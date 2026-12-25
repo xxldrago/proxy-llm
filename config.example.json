@@ -1,0 +1,163 @@
+{
+  "listen": "127.0.0.1:8080",
+  "server_keys": ["change-this-local-key"],
+  "zen_keys": [],
+  "go_keys": [],
+  // Anonymous traffic may be heavily blocked upstream. Prefer a Zen API Key.
+  "anonymous": true,
+  "keys_direct": false,
+  // WARP gives every free-model request a rotating Cloudflare egress.
+  "warp": {
+    "enabled": true,
+    "proxy_fallback": true,
+    "pool_size": 2,
+    "stack": "ipv6",
+    "source_ipv6": ""
+  },
+  "proxies": ["direct"],
+  "proxyfile": "",
+  // Free proxy lists used as rotating egress next to WARP.
+  "free_proxies": {
+    "enabled": true,
+    "sources": [
+      "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/all/data.txt",
+      "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+      "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt"
+    ],
+    "refresh_minutes": 30,
+    "max_proxies": 150,
+    "health_concurrency": 40,
+    "health_timeout_seconds": 8,
+    "health_url": "https://www.cloudflare.com/cdn-cgi/trace",
+    "egress_order": ["warp", "free_proxy", "direct"]
+  },
+  // Extra upstreams: Kilo, LLM7 and OVH are keyless; Freebuff needs auth tokens.
+  "providers": {
+    "freebuff": {
+      "enabled": false,
+      "base_url": "https://www.codebuff.com",
+      "auth_tokens": [],
+      "rotation_interval": "6h",
+      "request_timeout": "15m",
+      "prefix": "freebuff/"
+    },
+    "kilo": {
+      "enabled": true,
+      "base_url": "https://api.kilo.ai/api/gateway",
+      "prefix": "kilo/"
+    },
+    "llm7": {
+      "enabled": true,
+      "base_url": "https://api.llm7.io/v1",
+      "prefix": "llm7/"
+    },
+    "ovh": {
+      "enabled": true,
+      "base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+      "prefix": "ovh/"
+    }
+  },
+  // When a model reaches its limit the request moves to the next model here.
+  "chain": {
+    "aliases": {
+      "auto": [
+        "freebuff/minimax/minimax-m2.7",
+        "freebuff/z-ai/glm-5.1",
+        "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "kilo/prime-intellect/intellect-4:free",
+        "ovh/DeepSeek-V4.1-Flash-1017",
+        "ovh/Qwen3.5-397B-A17B",
+        "deepseek-v4.1-flash-free",
+        "nemotron-3.5-super-vl-free",
+        "hy4-flash-free",
+        "big-pickle",
+        "mimo-v2.6-flash-free",
+        "ovh/gpt-oss-120b",
+        "kilo/nvidia/nemotron-3.5-lightning:free",
+        "llm7/gpt-oss:20b"
+      ],
+      "strong": [
+        "freebuff/minimax/minimax-m2.7",
+        "freebuff/z-ai/glm-5.1",
+        "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "kilo/prime-intellect/intellect-4:free",
+        "ovh/DeepSeek-V4.1-Flash-1017",
+        "ovh/Qwen3.5-397B-A17B",
+        "deepseek-v4.1-flash-free",
+        "nemotron-3.5-super-vl-free",
+        "hy4-flash-free",
+        "big-pickle",
+        "mimo-v2.6-flash-free",
+        "ovh/gpt-oss-120b",
+        "kilo/nvidia/nemotron-3.5-lightning:free",
+        "llm7/gpt-oss:20b"
+      ]
+    },
+    "auto_failover": true,
+    "max_failover_models": 5,
+    "model_cooldown_seconds": 60,
+    "egress_retries": 3
+  },
+  "upstream": {
+    "zen": "https://opencode.ai/zen",
+    "go": "https://opencode.ai/zen/go",
+    "anonymous": "https://opencode.ai/inference",
+    "prompt_environment": {}
+  },
+  "retry": {
+    "max_attempts": 3,
+    "timeout_seconds": 300,
+    "stream_resume_enabled": false,
+    "stream_resume_max_attempts": 1,
+    "stream_resume_timeout": 60
+  },
+  "models": {
+    "refresh_seconds": 300,
+    "protocols": {},
+    "aliases": {},
+    "strip_free_suffix": false,
+    "free_only": false,
+    "active_probes": false
+  },
+  "performance": {
+    "max_idle_conns": 2048,
+    "max_idle_conns_per_host": 256,
+    "max_conns_per_host": 0,
+    "idle_conn_timeout_seconds": 120,
+    "connect_timeout_seconds": 5,
+    "failure_cooldown_seconds": 15,
+    "attempt_timeout_seconds": 0,
+    "first_event_timeout_seconds": 0,
+    "max_anonymous_exits": 8,
+    "free_tier_block_seconds": 900
+  },
+  "logging": {
+    "level": "info",
+    "ring_size": 2000,
+    "file_path": "",
+    "dump_request_bodies": false
+  },
+  "webui": {
+    "enabled": true,
+    "listen": "0.0.0.0:8081",
+    "username": "admin",
+    "password": "change-this-admin-password",
+    "session_ttl_minutes": 720
+  },
+  "prefer": "go",
+  "reasoning": {
+    "effort": "high",
+    "effort_by_model": {}
+  },
+  "rotation": {
+    "sota": {
+      "alias": "sota",
+      "order": ["deepseek-v4.1-flash", "glm-5.3", "grok-4.6", "kimi-k3", "qwen3.8-max"]
+    },
+    "sweet": {
+      "alias": "sweet",
+      "order": []
+    },
+    "first_output_seconds": 30
+  }
+}
