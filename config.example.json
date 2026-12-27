@@ -141,7 +141,7 @@
     "enabled": true,
     "listen": "0.0.0.0:8081",
     "username": "admin",
-    "password": "change-this-admin-password",
+    "password": "123456",
     "session_ttl_minutes": 720
   },
   "prefer": "go",

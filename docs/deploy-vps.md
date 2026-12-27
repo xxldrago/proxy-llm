@@ -160,24 +160,37 @@ ssh -L 8081:127.0.0.1:8081 -L 8080:127.0.0.1:8080 root@SERVER_IP
 
 Откройте в браузере `http://127.0.0.1:8081` и войдите с логином/паролем из `webui` в `config.json`.
 
-## 7. Автотуннель и установка конфигов агентам в один клик (macOS)
+## 7. Автотуннель и установка конфигов агентам в один клик (macOS, Linux, Windows)
 
-На своём Mac из папки проекта:
+На удалённом компьютере, которому нужен доступ к шлюзу, скопируйте папку `scripts` из проекта и запустите установку. Скрипт сам поднимает SSH-туннель до VPS, переподключается при обрыве и прописывает автозапуск при входе в систему.
+
+**macOS и Linux** (из папки проекта):
 
 ```bash
 VPS_HOST=SERVER_IP API_KEY=<ВАШ_КЛЮЧ> PUBLIC_BASE_URL=https://ВАШ-ДОМЕН bash scripts/tunnel.sh install
 ```
 
-Скрипт создаёт SSH-ключ, копирует его на сервер, прописывает LaunchAgent (автозапуск при входе в систему, переподключение при обрыве), открывает локальные порты `8080` (API) и `8081` (WebUI) и запускает локальный мост `scripts/agent-bridge.py` на `127.0.0.1:8082`.
+**Windows** (нужен встроенный OpenSSH Client; PowerShell):
 
-Для установки ключа по паролю один раз можно передать `VPS_PASSWORD=<пароль root>`. Если ключ уже скопирован через `ssh-copy-id`, пароль не нужен.
+```powershell
+$env:VPS_HOST="SERVER_IP"; $env:API_KEY="<ВАШ_КЛЮЧ>"; $env:PUBLIC_BASE_URL="https://ВАШ-ДОМЕН"
+.\scripts\tunnel.cmd install
+```
+
+Скрипт создаёт SSH-ключ, копирует его на сервер, ставит автозапуск (macOS — LaunchAgent, Linux — systemd user service или cron `@reboot`, Windows — задача планировщика при входе), открывает локальные порты `8080` (API) и `8081` (WebUI) и запускает локальный мост `scripts/agent-bridge.py` на `127.0.0.1:8082`.
+
+Первый раз ключ копируется по паролю root. В Linux можно передать `VPS_PASSWORD=<пароль root>` (если установлен `sshpass`), иначе скрипт попросит пароль один раз. В Windows пароль запрашивается один раз при установке. Если ключ уже скопирован через `ssh-copy-id`, пароль не нужен.
 
 Управление:
 
 ```bash
-bash scripts/tunnel.sh status
-bash scripts/tunnel.sh uninstall
+bash scripts/tunnel.sh status      # macOS / Linux
+.\scripts\tunnel.cmd status        # Windows
+bash scripts/tunnel.sh uninstall   # удалить автозапуск
+.\scripts\tunnel.cmd uninstall     # Windows
 ```
+
+На Windows для моста агентов нужен Python; без него туннель всё равно работает. На Linux для автозапуска без входа в систему выполните `sudo loginctl enable-linger <пользователь>`.
 
 После этого в WebUI на странице **Models & Agents** доступны все модели шлюза и кнопка установки настроек в OpenCode, Hermes, Claude Code, Codex, Cline, Continue, Aider, OpenClaw и любой другой агент.
 

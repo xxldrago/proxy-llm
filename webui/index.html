@@ -56,7 +56,7 @@
             <button class="nav-item" data-page="model-quotas" data-i18n="nav.model-quotas">
               模型与额度
             </button>
-            <button class="nav-item" data-page="agents">Models &amp; Agents</button>
+            <button class="nav-item" data-page="agents" data-i18n="nav.agents">Models &amp; Agents</button>
             <button class="nav-item" data-page="rotation" data-i18n="nav.rotation">模型轮转</button>
           </div>
           <div class="nav-group">
@@ -829,8 +829,8 @@
             <section class="section">
               <div class="section-head">
                 <div>
-                  <h2 class="section-title">Models</h2>
-                  <p class="section-caption">
+                  <h2 class="section-title" data-i18n="agents.models.title">Models</h2>
+                  <p class="section-caption" data-i18n="agents.models.caption">
                     Every model served by the gateway, including failover-chain aliases. Pick a default model for the agent configs below.
                   </p>
                 </div>
@@ -840,23 +840,24 @@
                   type="search"
                   placeholder="Search models…"
                   aria-label="Search models"
+                  data-i18n-attr="placeholder:agents.search,aria-label:agents.search"
                 />
               </div>
               <div class="agents-toolbar">
                 <span id="agents-model-count" class="section-caption"></span>
                 <span id="agents-selected" class="section-caption"></span>
-                <button id="agents-refresh" type="button" class="btn btn-sm">Refresh</button>
+                <button id="agents-refresh" type="button" class="btn btn-sm" data-i18n="agents.refresh">Refresh</button>
               </div>
               <div class="table-wrap agents-models-wrap">
                 <table class="table agents-models">
                   <thead>
                     <tr>
-                      <th>Model</th>
-                      <th>Provider</th>
-                      <th class="num">Context</th>
-                      <th class="num">Max output</th>
-                      <th>Capabilities</th>
-                      <th>Action</th>
+                      <th data-i18n="agents.col.model">Model</th>
+                      <th data-i18n="agents.col.provider">Provider</th>
+                      <th class="num" data-i18n="agents.col.context">Context</th>
+                      <th class="num" data-i18n="agents.col.maxOutput">Max output</th>
+                      <th data-i18n="agents.col.capabilities">Capabilities</th>
+                      <th data-i18n="agents.col.action">Action</th>
                     </tr>
                   </thead>
                   <tbody id="agents-models"></tbody>
@@ -866,19 +867,19 @@
             <section class="section">
               <div class="section-head">
                 <div>
-                  <h2 class="section-title">AI agents</h2>
-                  <p class="section-caption">
-                    Add this gateway to an agent with one click. The local helper on this Mac writes the config files and keeps a backup.
+                  <h2 class="section-title" data-i18n="agents.title">AI agents</h2>
+                  <p class="section-caption" data-i18n="agents.caption">
+                    Add this gateway to an agent with one click. The local helper on this computer writes the config files and keeps a backup.
                   </p>
                 </div>
                 <span id="agents-bridge-status" class="agent-bridge-status">…</span>
               </div>
               <div id="agents-list" class="agent-grid"></div>
               <div class="field">
-                <label for="agents-base-url">API base URL</label>
+                <label for="agents-base-url" data-i18n="agents.baseUrl">API base URL</label>
                 <div class="agents-copy-row">
                   <input id="agents-base-url" class="mono" readonly />
-                  <button id="agents-copy-base" type="button" class="btn btn-sm">Copy</button>
+                  <button id="agents-copy-base" type="button" class="btn btn-sm" data-i18n="common.copy">Copy</button>
                 </div>
               </div>
             </section>

@@ -1,6 +1,6 @@
 # 管理控制台与运行指南
 
-[English](management.md) | 简体中文 | [Tiếng Việt](management.vi.md) | [Italiano](management.it.md)
+[English](management.md) | 简体中文 | [Русский](management.ru.md) | [Tiếng Việt](management.vi.md) | [Italiano](management.it.md)
 
 本文说明当前实现的管理功能、OAuth、额度、模型轮转、诊断与持久化。服务启动及推理 API 示例见[简体中文 README](../README.zh-CN.md)，完整配置起点为 [config.example.json](../config.example.json)。管理端与推理 API 使用不同监听地址；下文 `/api/*` 都是管理端路由。
 
@@ -17,7 +17,7 @@ export GOMODCACHE="$PWD/.local/go-modules"
 go build -trimpath -o opencode2api ./cmd/opencode2api
 ```
 
-启动前在本机编辑配置：替换 `server_keys` 和 `webui.password`，填入 `zen_keys` 或 `go_keys`。本地管理建议 `webui.listen: "127.0.0.1:8081"`；示例的 `0.0.0.0:8081` 会监听所有接口。密码至少 10 字符，示例管理员名为 `admin`。
+启动前在本机编辑配置：替换 `server_keys` 和 `webui.password`，填入 `zen_keys` 或 `go_keys`。本地管理建议 `webui.listen: "127.0.0.1:8081"`；示例的 `0.0.0.0:8081` 会监听所有接口。密码至少 6 个字符，示例管理员名为 `admin`。
 
 ```bash
 ./opencode2api -config config.json

@@ -1,6 +1,6 @@
 # Console di gestione e guida operativa
 
-[English](management.md) | [简体中文](management.zh-CN.md) | [Tiếng Việt](management.vi.md) | Italiano
+[English](management.md) | [简体中文](management.zh-CN.md) | [Русский](management.ru.md) | [Tiếng Việt](management.vi.md) | Italiano
 
 Questa guida descrive le funzioni di gestione attualmente implementate, OAuth, quote, rotazione dei modelli, diagnostica e persistenza. Per avvio del servizio ed esempi delle API di inferenza consulta il [README in italiano](../README.it.md); il punto di partenza per la configurazione completa è [config.example.json](../config.example.json). La gestione e le API di inferenza usano listener distinti; tutte le rotte `/api/*` riportate qui appartengono alla gestione.
 
@@ -17,7 +17,7 @@ export GOMODCACHE="$PWD/.local/go-modules"
 go build -trimpath -o opencode2api ./cmd/opencode2api
 ```
 
-Prima dell'avvio modifica la configurazione localmente: sostituisci `server_keys` e `webui.password`, poi imposta `zen_keys` o `go_keys`. Per la gestione locale è consigliato `webui.listen: "127.0.0.1:8081"`; il valore di esempio `0.0.0.0:8081` ascolta su tutte le interfacce. La password deve avere almeno 10 caratteri; il nome amministratore di esempio è `admin`.
+Prima dell'avvio modifica la configurazione localmente: sostituisci `server_keys` e `webui.password`, poi imposta `zen_keys` o `go_keys`. Per la gestione locale è consigliato `webui.listen: "127.0.0.1:8081"`; il valore di esempio `0.0.0.0:8081` ascolta su tutte le interfacce. La password deve avere almeno 6 caratteri; il nome amministratore di esempio è `admin`.
 
 ```bash
 ./opencode2api -config config.json

@@ -1,6 +1,6 @@
 # Hướng dẫn quản trị và vận hành
 
-[English](management.md) | [简体中文](management.zh-CN.md) | Tiếng Việt | [Italiano](management.it.md)
+[English](management.md) | [简体中文](management.zh-CN.md) | [Русский](management.ru.md) | Tiếng Việt | [Italiano](management.it.md)
 
 Tài liệu này mô tả các chức năng quản trị hiện có, OAuth, hạn mức, luân chuyển mô hình, chẩn đoán và lưu trữ trạng thái. Cách khởi động dịch vụ và ví dụ API suy luận có trong [README tiếng Việt](../README.vi.md); cấu hình mẫu đầy đủ nằm ở [config.example.json](../config.example.json). Giao diện quản trị và API suy luận dùng địa chỉ lắng nghe riêng; mọi đường dẫn `/api/*` bên dưới đều thuộc cổng quản trị.
 
@@ -17,7 +17,7 @@ export GOMODCACHE="$PWD/.local/go-modules"
 go build -trimpath -o opencode2api ./cmd/opencode2api
 ```
 
-Trước khi chạy, chỉnh cấu hình trên máy: thay `server_keys` và `webui.password`, rồi điền `zen_keys` hoặc `go_keys`. Khi chỉ quản trị cục bộ, nên dùng `webui.listen: "127.0.0.1:8081"`; giá trị mẫu `0.0.0.0:8081` lắng nghe trên mọi giao diện. Mật khẩu phải có ít nhất 10 ký tự; tên quản trị viên trong cấu hình mẫu là `admin`.
+Trước khi chạy, chỉnh cấu hình trên máy: thay `server_keys` và `webui.password`, rồi điền `zen_keys` hoặc `go_keys`. Khi chỉ quản trị cục bộ, nên dùng `webui.listen: "127.0.0.1:8081"`; giá trị mẫu `0.0.0.0:8081` lắng nghe trên mọi giao diện. Mật khẩu phải có ít nhất 6 ký tự; tên quản trị viên trong cấu hình mẫu là `admin`.
 
 ```bash
 ./opencode2api -config config.json

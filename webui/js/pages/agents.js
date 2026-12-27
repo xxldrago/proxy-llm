@@ -1,21 +1,26 @@
 // Page: models and AI agents — the full gateway catalog and one-click agent setup.
 import { api, derivedAPIBase, hasSession } from "../api.js";
 import { $, el, emptyRow, formatNumber, openDialog, copyText, toast } from "../ui.js";
+import { t, onChange } from "../i18n.js";
 
 const BRIDGE = "http://127.0.0.1:8082";
 const SELECTED_KEY = "proxy-llm.agents.model";
 
 const AGENT_DEFS = [
-  { id: "opencode", name: "OpenCode (Desktop / CLI)", hint: "~/.config/opencode/opencode.json + opencode.jsonc — all models" },
-  { id: "hermes", name: "Hermes Agent", hint: "~/.hermes/config.yaml — provider ofu-vps + all models" },
-  { id: "claude-code", name: "Claude Code", hint: "~/.claude/settings.json — Anthropic Messages endpoint" },
-  { id: "codex", name: "Codex CLI", hint: "~/.codex/config.toml — Responses API" },
-  { id: "cline", name: "Cline", hint: "~/.cline/data/settings/providers.json" },
-  { id: "continue", name: "Continue", hint: "~/.continue/config.yaml — all models" },
-  { id: "aider", name: "Aider", hint: "~/.aider.conf.yml" },
-  { id: "openclaw", name: "OpenClaw", hint: "~/.openclaw/config.json" },
-  { id: "generic", name: "Any other agent", hint: "Copy the base URL, API key and model" },
+  { id: "opencode", name: "OpenCode (Desktop / CLI)", hintKey: "agents.hint.opencode", hint: "~/.config/opencode/opencode.json + opencode.jsonc — all models" },
+  { id: "hermes", name: "Hermes Agent", hintKey: "agents.hint.hermes", hint: "~/.hermes/config.yaml — provider ofu-vps + all models" },
+  { id: "claude-code", name: "Claude Code", hintKey: "agents.hint.claude-code", hint: "~/.claude/settings.json — Anthropic Messages endpoint" },
+  { id: "codex", name: "Codex CLI", hintKey: "agents.hint.codex", hint: "~/.codex/config.toml — Responses API" },
+  { id: "cline", name: "Cline", hintKey: "agents.hint.cline", hint: "~/.cline/data/settings/providers.json" },
+  { id: "continue", name: "Continue", hintKey: "agents.hint.continue", hint: "~/.continue/config.yaml — all models" },
+  { id: "aider", name: "Aider", hintKey: "agents.hint.aider", hint: "~/.aider.conf.yml" },
+  { id: "openclaw", name: "OpenClaw", hintKey: "agents.hint.openclaw", hint: "~/.openclaw/config.json" },
+  { id: "generic", name: "Any other agent", nameKey: "agents.def.generic", hintKey: "agents.hint.generic", hint: "Copy the base URL, API key and model" },
 ];
+
+function agentName(agent) {
+  return agent.nameKey ? t(agent.name, agent.nameKey) : agent.name;
+}
 
 let models = [];
 let bridge = null;
@@ -77,9 +82,9 @@ function renderModels() {
     return `${model.id || ""} ${provider}`.toLowerCase().includes(query);
   });
   const count = $("#agents-model-count");
-  if (count) count.textContent = `${filtered.length} / ${models.length} models`;
+  if (count) count.textContent = t(`${filtered.length} / ${models.length} models`, "agents.count", filtered.length, models.length);
   const selected = $("#agents-selected");
-  if (selected) selected.textContent = `Selected for agent configs: ${selectedModel}`;
+  if (selected) selected.textContent = t(`Selected for agent configs: ${selectedModel}`, "agents.selected", selectedModel);
   for (const model of filtered) {
     const info = modelInfo(model);
     const provider = providerOf(model);
@@ -87,31 +92,31 @@ function renderModels() {
     const use = el("button", {
       type: "button",
       class: `btn btn-sm ${active ? "btn-primary" : ""}`.trim(),
-      text: active ? "Selected" : "Use",
+      text: active ? t("Selected", "agents.selectedBtn") : t("Use", "agents.use"),
     });
     use.addEventListener("click", () => {
       rememberModel(model.id);
       renderModels();
-      toast(`Default model: ${model.id}`);
+      toast(t(`Default model: ${model.id}`, "agents.defaultModel", model.id));
     });
-    const copy = el("button", { type: "button", class: "btn btn-sm btn-ghost", text: "Copy ID" });
+    const copy = el("button", { type: "button", class: "btn btn-sm btn-ghost", text: t("Copy ID", "agents.copyId") });
     copy.addEventListener("click", () => copyText(model.id));
     const capabilities = [];
-    if (info.reasoning) capabilities.push(chip("reasoning", "tone-reason"));
-    if (info.vision) capabilities.push(chip("vision", "tone-vision"));
-    if (info.tools) capabilities.push(chip("tools"));
+    if (info.reasoning) capabilities.push(chip(t("reasoning", "agents.cap.reasoning"), "tone-reason"));
+    if (info.vision) capabilities.push(chip(t("vision", "agents.cap.vision"), "tone-vision"));
+    if (info.tools) capabilities.push(chip(t("tools", "agents.cap.tools")));
     const row = el("tr", { class: active ? "is-selected" : "" }, [
       el("td", { class: "mono", text: model.id }),
       el("td", {}, [el("span", { class: `provider-badge provider-${provider.toLowerCase()}`, text: provider })]),
       el("td", { class: "num", text: info.context ? formatNumber(info.context) : "—" }),
       el("td", { class: "num", text: info.output ? formatNumber(info.output) : "—" }),
-      el("td", {}, [el("div", { class: "model-caps" }, capabilities.length ? capabilities : [chip("chat")])]),
+      el("td", {}, [el("div", { class: "model-caps" }, capabilities.length ? capabilities : [chip(t("chat", "agents.cap.chat"))])]),
       el("td", {}, [el("div", { class: "agent-actions" }, [use, copy])]),
     ]);
     host.append(row);
   }
   if (!filtered.length) {
-    emptyRow(host, 6, loadError || (models.length ? "No matching models" : "Loading models…"));
+    emptyRow(host, 6, loadError || (models.length ? t("No matching models", "agents.noMatch") : t("Loading models…", "agents.loading")));
   }
 }
 
@@ -142,10 +147,11 @@ function setBridgeStatus() {
   const status = $("#agents-bridge-status");
   if (!status) return;
   if (bridge) {
-    status.textContent = `Local helper: connected · ${bridge.base_url || "127.0.0.1:8082"}`;
+    const helperBase = bridge.base_url || "127.0.0.1:8082";
+    status.textContent = t(`Local helper: connected · ${helperBase}`, "agents.bridgeConnected", helperBase);
     status.className = "agent-bridge-status ok";
   } else {
-    status.textContent = "Local helper: offline — run scripts/tunnel.sh install";
+    status.textContent = t("Local helper: offline — run scripts/tunnel.sh install", "agents.bridgeOffline");
     status.className = "agent-bridge-status bad";
   }
   const base = $("#agents-base-url");
@@ -158,7 +164,7 @@ function showPreview(title, data) {
     body.append(el("p", { class: "section-caption", text: data.notes.join(" ") }));
   }
   for (const file of data.files || []) {
-    const copy = el("button", { type: "button", class: "btn btn-sm btn-ghost", text: "Copy" });
+    const copy = el("button", { type: "button", class: "btn btn-sm btn-ghost", text: t("Copy", "common.copy") });
     copy.addEventListener("click", () => copyText(file.content));
     body.append(
       el("div", { class: "code-card" }, [
@@ -171,7 +177,7 @@ function showPreview(title, data) {
     title,
     size: "dialog-lg",
     body,
-    actions: [{ label: "Close", kind: "btn-primary" }],
+    actions: [{ label: t("Close", "agents.close"), kind: "btn-primary" }],
   });
 }
 
@@ -185,7 +191,7 @@ function offlineSnippet(agent) {
           content: `Base URL: ${base}/v1\nAPI key: YOUR_API_KEY\nModel: ${selectedModel}\nAnthropic base URL: ${base}`,
         },
       ],
-      notes: ["Start the local helper (scripts/tunnel.sh install) to install configs with one click."],
+      notes: [t("Start the local helper (scripts/tunnel.sh install) to install configs with one click.", "agents.offlineNote")],
     };
   }
   return {
@@ -203,7 +209,7 @@ async function previewAgent(agent) {
   let data;
   if (!bridge || agent.id === "generic") {
     if (!bridge) {
-      showPreview(agent.name, offlineSnippet(agent));
+      showPreview(agentName(agent), offlineSnippet(agent));
       return;
     }
   }
@@ -215,12 +221,12 @@ async function previewAgent(agent) {
     toast(error.message, true);
     return;
   }
-  showPreview(data.name || agent.name, data);
+  showPreview(data.name || agentName(agent), data);
 }
 
 async function applyAgent(agent, button) {
   if (!bridge) {
-    toast("Local helper is offline. Run scripts/tunnel.sh install on this Mac.", true);
+    toast(t("Local helper is offline. Run scripts/tunnel.sh install on this Mac.", "agents.offlineToast"), true);
     return;
   }
   button.disabled = true;
@@ -234,7 +240,8 @@ async function applyAgent(agent, button) {
       }),
     });
     const files = (result.files || []).map((file) => file.path).join(", ");
-    toast(`${result.name || agent.name}: saved ${files || "OK"}`);
+    const agentLabel = result.name || agentName(agent);
+    toast(t(`${agentLabel}: saved ${files || "OK"}`, "agents.saved", agentLabel, files || "OK"));
     await reloadAgents();
   } catch (error) {
     toast(error.message, true);
@@ -251,7 +258,7 @@ async function undoAgent(agent, button) {
       method: "POST",
       body: JSON.stringify({ agent: agent.id }),
     });
-    toast(`${result.name || agent.name}: removed`);
+    toast(t(`${result.name || agentName(agent)}: removed`, "agents.removed", result.name || agentName(agent)));
     await reloadAgents();
   } catch (error) {
     toast(error.message, true);
@@ -270,34 +277,37 @@ function renderAgents() {
     const card = el("div", { class: `agent-card${configured ? " is-configured" : ""}` });
     card.append(
       el("div", { class: "agent-card-head" }, [
-        el("h3", { text: def.name }),
-        el("span", { class: `agent-state ${configured ? "ok" : ""}`.trim(), text: configured ? "Configured" : "Not configured" }),
+        el("h3", { text: agentName(def) }),
+        el("span", {
+          class: `agent-state ${configured ? "ok" : ""}`.trim(),
+          text: configured ? t("Configured", "agents.configured") : t("Not configured", "agents.notConfigured"),
+        }),
       ]),
-      el("p", { class: "agent-hint", text: def.hint }),
+      el("p", { class: "agent-hint", text: t(def.hint, def.hintKey) }),
     );
     if (status.paths?.length) {
       card.append(el("p", { class: "agent-paths mono", text: status.paths.join(" · ") }));
     }
     const actions = el("div", { class: "agent-actions" });
-    const preview = el("button", { type: "button", class: "btn btn-sm btn-ghost", text: "Preview" });
+    const preview = el("button", { type: "button", class: "btn btn-sm btn-ghost", text: t("Preview", "agents.preview") });
     preview.addEventListener("click", () => previewAgent({ ...def, ...status }));
     actions.append(preview);
     if (def.id === "generic") {
-      const copy = el("button", { type: "button", class: "btn btn-sm btn-primary", text: "Copy settings" });
+      const copy = el("button", { type: "button", class: "btn btn-sm btn-primary", text: t("Copy settings", "agents.copySettings") });
       copy.addEventListener("click", () => previewAgent({ ...def, ...status }));
       actions.append(copy);
     } else {
       const apply = el("button", {
         type: "button",
         class: "btn btn-sm btn-primary",
-        text: configured ? "Update" : "Add with one click",
+        text: configured ? t("Update", "agents.update") : t("Add with one click", "agents.addOneClick"),
         disabled: !bridge,
-        title: bridge ? "Write the config file on this Mac" : "Run scripts/tunnel.sh install first",
+        title: bridge ? t("Write the config file on this Mac", "agents.applyTitle") : t("Run scripts/tunnel.sh install first", "agents.applyTitleOffline"),
       });
       apply.addEventListener("click", () => applyAgent({ ...def, ...status }, apply));
       actions.append(apply);
       if (configured) {
-        const remove = el("button", { type: "button", class: "btn btn-sm btn-danger", text: "Remove", disabled: !bridge });
+        const remove = el("button", { type: "button", class: "btn btn-sm btn-danger", text: t("Remove", "agents.remove"), disabled: !bridge });
         remove.addEventListener("click", () => undoAgent({ ...def, ...status }, remove));
         actions.append(remove);
       }
@@ -328,7 +338,7 @@ async function load() {
         rememberModel(models[0].id);
       }
     } else {
-      loadError = catalog.reason?.message || "Could not load models";
+      loadError = catalog.reason?.message || t("Could not load models", "agents.loadError");
       toast(loadError, true);
     }
     setBridgeStatus();
@@ -350,6 +360,11 @@ export default {
     $("#agents-model-search")?.addEventListener("input", renderModels);
     $("#agents-refresh")?.addEventListener("click", () => load());
     $("#agents-copy-base")?.addEventListener("click", () => copyText($("#agents-base-url")?.value || ""));
+    onChange(() => {
+      setBridgeStatus();
+      renderModels();
+      renderAgents();
+    });
   },
   show() {
     renderModels();

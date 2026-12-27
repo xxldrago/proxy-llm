@@ -1,6 +1,6 @@
 # Management console and operations guide
 
-[English](management.md) | [简体中文](management.zh-CN.md) | [Tiếng Việt](management.vi.md) | [Italiano](management.it.md)
+[English](management.md) | [简体中文](management.zh-CN.md) | [Русский](management.ru.md) | [Tiếng Việt](management.vi.md) | [Italiano](management.it.md)
 
 This guide covers the implemented management features, OAuth, quota, model rotation, diagnostics, and persistence. See the [English README](../README.md) for startup and inference API examples, and [config.example.json](../config.example.json) for a configuration starting point. Management and inference use separate listeners; every `/api/*` route below belongs to the management listener.
 
@@ -17,7 +17,7 @@ export GOMODCACHE="$PWD/.local/go-modules"
 go build -trimpath -o opencode2api ./cmd/opencode2api
 ```
 
-Before starting, edit the configuration locally: replace `server_keys` and `webui.password`, and supply `zen_keys` or `go_keys`. For local management, use `webui.listen: "127.0.0.1:8081"`; the example's `0.0.0.0:8081` listens on all interfaces. The password must contain at least 10 characters; the example administrator name is `admin`.
+Before starting, edit the configuration locally: replace `server_keys` and `webui.password`, and supply `zen_keys` or `go_keys`. For local management, use `webui.listen: "127.0.0.1:8081"`; the example's `0.0.0.0:8081` listens on all interfaces. The password must contain at least 6 characters; the example administrator name is `admin`.
 
 ```bash
 ./opencode2api -config config.json
@@ -42,7 +42,7 @@ The configuration directory must be writable. On first startup, `webui.password`
 | Configuration | `/#config` | Keys, proxies, timeouts, routes, WARP, and logging. |
 | Account security | `/#account` | Change the administrator username and password. |
 
-The UI supports Simplified Chinese, English, Vietnamese, and Italian. Language and theme choices are stored in the browser. The old `#playground` and `#logs` links open Diagnostics; `#availability` opens Models and quota.
+The UI supports Simplified Chinese, English, Russian, Vietnamese, and Italian. Language and theme choices are stored in the browser. The old `#playground` and `#logs` links open Diagnostics; `#availability` opens Models and quota.
 
 Administrators log in with a username and password and receive an `HttpOnly`, `SameSite=Strict` session cookie. Every management API except login requires a valid session. Writes also require `X-CSRF-Token`; when an `Origin` header is present, it must match the service's origin. Login and session responses provide `csrf_token`. Local `server_keys` do not grant management access.
 

@@ -512,8 +512,8 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if err := cfg.validateLogFilePath(path); err != nil {
 		return Config{}, err
 	}
-	if cfg.WebUI.Password != "" && len(cfg.WebUI.Password) < 10 {
-		return Config{}, errors.New("webui.password must contain at least 10 characters")
+	if cfg.WebUI.Password != "" && len(cfg.WebUI.Password) < 6 {
+		return Config{}, errors.New("webui.password must contain at least 6 characters")
 	}
 	if cfg.WebUI.Enabled {
 		cfg.WebUI.Listen = strings.TrimSpace(cfg.WebUI.Listen)

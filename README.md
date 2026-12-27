@@ -1,6 +1,6 @@
 # proxy-llm (combined opencode2api gateway)
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md)
 
 ## Combined free-model failover gateway
 
@@ -281,7 +281,7 @@ Availability is learned from real traffic by default. Synthetic checks run only 
 
 ## Management and OAuth
 
-The WebUI has overview, diagnostics/Playground/logs, client access, API keys, models/quota, models & agents, rotation, configuration, and account pages. It supports Simplified Chinese, English, Vietnamese, and Italian; language/theme choices are stored in the browser. See the [management guide](docs/management.md) for endpoint details.
+The WebUI has overview, diagnostics/Playground/logs, client access, API keys, models/quota, models & agents, rotation, configuration, and account pages. It supports Simplified Chinese, English, Russian, Vietnamese, and Italian; language/theme choices are stored in the browser. See the [management guide](docs/management.md) for endpoint details.
 
 Management authentication uses an administrator session cookie, CSRF tokens for writes, and login throttling. Changing the administrator credentials invalidates sessions. Local API keys do not grant management access. `GET /api/config` masks secrets; password-confirmed reveal can expose manual keys/proxy values, but never OAuth tokens.
 

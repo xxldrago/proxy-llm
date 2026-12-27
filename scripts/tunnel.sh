@@ -1,12 +1,15 @@
 #!/bin/bash
 # SSH tunnel to the proxy-llm VPS plus the local agent bridge.
 #
-#   scripts/tunnel.sh install     Install the SSH key, LaunchAgent and start it now
-#   scripts/tunnel.sh uninstall   Stop and remove the LaunchAgent
-#   scripts/tunnel.sh status      Show whether the tunnel and bridge are alive
-#   scripts/tunnel.sh run         Foreground loop (used by the LaunchAgent)
+# Works on macOS (LaunchAgent) and Linux (systemd user service, or cron @reboot).
+# On Windows use scripts\tunnel.ps1 with the same install/status/uninstall/run commands.
 #
-# Ports on this Mac:
+#   scripts/tunnel.sh install     Install the SSH key, autostart and start it now
+#   scripts/tunnel.sh uninstall   Stop and remove the autostart
+#   scripts/tunnel.sh status      Show whether the tunnel and bridge are alive
+#   scripts/tunnel.sh run         Foreground loop (used by the autostart)
+#
+# Ports on this computer:
 #   127.0.0.1:8081 -> VPS 127.0.0.1:8081  WebUI (open http://127.0.0.1:8081)
 #   127.0.0.1:8080 -> VPS 127.0.0.1:8080  Gateway API (OpenAI / Anthropic)
 #   127.0.0.1:8082                        Agent bridge for one-click configs
@@ -29,6 +32,8 @@ CLIENT_CONFIG="$HOME/.config/proxy-llm/client.json"
 PLIST="$HOME/Library/LaunchAgents/com.proxy-llm.tunnel.plist"
 LABEL="com.proxy-llm.tunnel"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OS_NAME="$(uname -s)"
+SYSTEMD_UNIT="$HOME/.config/systemd/user/proxy-llm-tunnel.service"
 
 log() { printf '[proxy-llm tunnel] %s\n' "$*" >&2; }
 
@@ -48,18 +53,17 @@ ensure_key() {
   if ssh_key_auth; then
     return 0
   fi
-  if ! command -v sshpass >/dev/null 2>&1 || [ -z "$VPS_PASSWORD" ]; then
-    log "SSH key is not authorized on $VPS_USER@$VPS_HOST."
-    log "Install it once with either:"
-    log "  ssh-copy-id -i $SSH_KEY.pub $VPS_USER@$VPS_HOST"
-    log "or rerun with VPS_PASSWORD=... scripts/tunnel.sh install"
-    return 1
-  fi
   log "installing SSH public key on $VPS_HOST"
-  sshpass -p "$VPS_PASSWORD" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-    -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 \
-    -o ConnectTimeout=15 "$VPS_USER@$VPS_HOST" \
-    'mkdir -p /root/.ssh && chmod 700 /root/.ssh && touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && cat >> /root/.ssh/authorized_keys' < "${SSH_KEY}.pub" || return 1
+  local remote_cmd='mkdir -p /root/.ssh && chmod 700 /root/.ssh && touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && cat >> /root/.ssh/authorized_keys'
+  if command -v sshpass >/dev/null 2>&1 && [ -n "$VPS_PASSWORD" ]; then
+    sshpass -p "$VPS_PASSWORD" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 \
+      -o ConnectTimeout=15 "$VPS_USER@$VPS_HOST" "$remote_cmd" < "${SSH_KEY}.pub" || return 1
+  else
+    log "enter the $VPS_USER password on $VPS_HOST once (or set VPS_PASSWORD=... and install sshpass)"
+    ssh -o StrictHostKeyChecking=accept-new -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+      -o NumberOfPasswordPrompts=1 -o ConnectTimeout=15 "$VPS_USER@$VPS_HOST" "$remote_cmd" < "${SSH_KEY}.pub" || return 1
+  fi
   ssh_key_auth
 }
 
@@ -106,11 +110,57 @@ PY
   umask 022
 }
 
+install_linux_agent() {
+  mkdir -p "$(dirname "$SYSTEMD_UNIT")"
+  cat > "$SYSTEMD_UNIT" <<EOF
+[Unit]
+Description=proxy-llm SSH tunnel and agent bridge
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/bin/bash "$APP_DIR/tunnel.sh" run
+Restart=always
+RestartSec=3
+Environment=HOME=$HOME
+Environment=VPS_HOST=$VPS_HOST
+Environment=VPS_USER=$VPS_USER
+Environment=SSH_KEY=$SSH_KEY
+Environment=KNOWN_HOSTS=$KNOWN_HOSTS
+Environment=LOCAL_API_PORT=$LOCAL_API_PORT
+Environment=LOCAL_WEB_PORT=$LOCAL_WEB_PORT
+Environment=BRIDGE_PORT=$BRIDGE_PORT
+
+[Install]
+WantedBy=default.target
+EOF
+  if systemctl --user show-environment >/dev/null 2>&1; then
+    systemctl --user daemon-reload
+    systemctl --user enable proxy-llm-tunnel.service >/dev/null 2>&1
+    systemctl --user restart proxy-llm-tunnel.service
+    loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || log "note: run 'sudo loginctl enable-linger $(id -un)' to autostart at boot without login"
+    log "systemd user service proxy-llm-tunnel.service installed and started"
+  else
+    nohup /bin/bash "$APP_DIR/tunnel.sh" run >>"$STATE_DIR/tunnel.log" 2>&1 &
+    if command -v crontab >/dev/null 2>&1; then
+      ( crontab -l 2>/dev/null | grep -v 'tunnel.sh run'; printf '@reboot /bin/bash "%s" run >> "%s/tunnel.log" 2>&1\n' "$APP_DIR/tunnel.sh" "$STATE_DIR" ) | crontab -
+      log "cron @reboot entry installed and tunnel started in background"
+    else
+      log "tunnel started in background; autostart needs systemd --user or crontab (not available)"
+    fi
+  fi
+}
+
 install_agent() {
-  mkdir -p "$APP_DIR" "$STATE_DIR" "$HOME/Library/LaunchAgents"
+  mkdir -p "$APP_DIR" "$STATE_DIR"
   cp "$SCRIPT_DIR/tunnel.sh" "$APP_DIR/tunnel.sh"
   cp "$SCRIPT_DIR/agent-bridge.py" "$APP_DIR/agent-bridge.py"
   chmod +x "$APP_DIR/tunnel.sh" "$APP_DIR/agent-bridge.py"
+  if [ "$OS_NAME" != "Darwin" ]; then
+    install_linux_agent
+    return
+  fi
+  mkdir -p "$HOME/Library/LaunchAgents"
   cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -238,10 +288,16 @@ status() {
     echo "agent bridge : DOWN"
     ok=1
   fi
-  if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
-    echo "LaunchAgent  : loaded ($LABEL)"
+  if [ "$OS_NAME" = "Darwin" ]; then
+    if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+      echo "LaunchAgent  : loaded ($LABEL)"
+    else
+      echo "LaunchAgent  : not loaded"
+    fi
+  elif systemctl --user is-active --quiet proxy-llm-tunnel.service 2>/dev/null; then
+    echo "Service      : active (systemd user proxy-llm-tunnel.service)"
   else
-    echo "LaunchAgent  : not loaded"
+    echo "Service      : not active (systemd user proxy-llm-tunnel.service)"
   fi
   return "$ok"
 }
@@ -258,9 +314,19 @@ case "${1:-install}" in
     echo "Logs: $STATE_DIR/tunnel.log and $STATE_DIR/bridge.log"
     ;;
   uninstall)
-    launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
-    rm -f "$PLIST"
-    log "LaunchAgent removed"
+    if [ "$OS_NAME" = "Darwin" ]; then
+      launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+      rm -f "$PLIST"
+      log "LaunchAgent removed"
+    else
+      if systemctl --user show-environment >/dev/null 2>&1; then
+        systemctl --user disable --now proxy-llm-tunnel.service >/dev/null 2>&1 || true
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+      fi
+      ( crontab -l 2>/dev/null | grep -v 'tunnel.sh run' ) | crontab - 2>/dev/null || true
+      rm -f "$SYSTEMD_UNIT"
+      log "autostart removed (to stop a running tunnel now: pkill -f 'tunnel.sh run')"
+    fi
     ;;
   status)
     status
