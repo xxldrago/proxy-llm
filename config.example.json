@@ -50,9 +50,12 @@
   // Optional user-owned relays (bansos-router style): the chat request is
   // rewritten to the relay URL with x-relay-target / x-relay-path headers.
   // Leave "relay" out of egress_order or set enabled=false to disable.
+  // Optional user-owned relays (see workers/cloudflare-proxy-worker.js).
+  // Deploy the worker and put its URL below, then add "relay" to
+  // free_proxies.egress_order to use it as an egress kind.
   "relay": {
     "enabled": false,
-    "urls": ["https://relay.example.com/relay"],
+    "urls": ["https://proxy-llm-relay.<account>.workers.dev"],
     "allowed_targets": [
       "https://api.kilocode.ai",
       "https://api.llm7.io",
