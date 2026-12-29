@@ -55,7 +55,10 @@
   // free_proxies.egress_order to use it as an egress kind.
   "relay": {
     "enabled": true,
-    "urls": ["https://proxy-llm-relay.xxldrago.workers.dev"],
+    "urls": [
+      "https://proxy-llm-relay.xxldrago.workers.dev",
+      "https://vercel-relay-chi-ecru.vercel.app/api/proxy-relay"
+    ],
     "allowed_targets": [
       "https://api.kilocode.ai",
       "https://api.llm7.io",
