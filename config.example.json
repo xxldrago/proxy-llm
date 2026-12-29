@@ -60,11 +60,13 @@
       "https://vercel-relay-chi-ecru.vercel.app/api/proxy-relay"
     ],
     "allowed_targets": [
-      "https://api.kilocode.ai",
+      "https://api.kilo.ai",
       "https://api.llm7.io",
-      "https://llm7.io",
       "https://oai.endpoints.kepler.ai.cloud.ovh.net",
-      "https://text.pollinations.ai"
+      "https://text.pollinations.ai",
+      "https://flm.stonech.at",
+      "https://api.apiaifree.com",
+      "https://oai.aihorde.net"
     ]
   },
   // Extra upstreams: Kilo, LLM7, OVH, Pollinations, FLM, APIsFreeLLM and AI-Horde are keyless; Freebuff needs auth tokens.
