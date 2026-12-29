@@ -6,6 +6,8 @@ package keyless
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"opencode2api/internal/config"
+	"opencode2api/internal/failure"
 )
 
 // Model is one routable public model. ID carries the provider prefix.
@@ -72,6 +75,20 @@ type envelope struct {
 	Data []catalogApiModel `json:"data"`
 }
 
+// deadModelThreshold is how many consecutive missing-model answers mark a
+// catalog entry dead. The entry is hidden from /v1/models and skipped by the
+// chain until deadModelTTL expires, without spending quota on active probes.
+const (
+	deadModelThreshold = 3
+	deadModelTTL       = 30 * time.Minute
+)
+
+// modelHealth is the passive liveness state of one catalog entry.
+type modelHealth struct {
+	failures  int
+	deadUntil time.Time
+}
+
 // Registry owns the merged catalog of the keyless providers.
 type Registry struct {
 	cfg config.ProvidersConfig
@@ -81,6 +98,11 @@ type Registry struct {
 	models []Model
 	byID   map[string]Model
 
+	healthMu sync.Mutex
+	health   map[string]*modelHealth
+
+	refreshMu sync.Mutex
+
 	keys map[string]*keyPool
 }
 
@@ -89,7 +111,7 @@ func New(cfg config.ProvidersConfig, log *slog.Logger) *Registry {
 	if log == nil {
 		log = slog.Default()
 	}
-	r := &Registry{cfg: cfg, log: log, byID: map[string]Model{}, keys: map[string]*keyPool{}}
+	r := &Registry{cfg: cfg, log: log, byID: map[string]Model{}, health: map[string]*modelHealth{}, keys: map[string]*keyPool{}}
 	for provider, keys := range map[string][]string{
 		"kilo":         cfg.Kilo.APIKeys,
 		"llm7":         cfg.LLM7.APIKeys,
@@ -112,11 +134,12 @@ func New(cfg config.ProvidersConfig, log *slog.Logger) *Registry {
 type keyPool struct {
 	log *slog.Logger
 
-	mu      sync.Mutex
-	keys    []string
-	cooling map[string]time.Time
-	lastErr map[string]string
-	cursor  int
+	mu       sync.Mutex
+	keys     []string
+	cooling  map[string]time.Time
+	failures map[string]int
+	lastErr  map[string]string
+	cursor   int
 }
 
 func newKeyPool(keys []string) *keyPool {
@@ -130,7 +153,7 @@ func newKeyPool(keys []string) *keyPool {
 	if len(cleaned) == 0 {
 		return nil
 	}
-	return &keyPool{keys: cleaned, cooling: map[string]time.Time{}, lastErr: map[string]string{}}
+	return &keyPool{keys: cleaned, cooling: map[string]time.Time{}, failures: map[string]int{}, lastErr: map[string]string{}}
 }
 
 // pick returns the next key that is not cooling down. When every key is
@@ -153,38 +176,54 @@ func (p *keyPool) pick() (string, bool) {
 }
 
 // report cools a key after a rate limit or auth rejection and clears the
-// cooldown after a successful call. A Retry-After hint from the upstream
-// replaces the default rate-limit cooldown (clamped to 1-15 minutes).
-func (p *keyPool) report(log *slog.Logger, key string, status int, retryAfter time.Duration) {
+// cooldown after a successful call. Rate-limit cooldowns double with each
+// consecutive failure up to 8x the 5 minute base, and a longer Retry-After
+// extends them up to the same ceiling. A free-tier IP abuse 403 is scoped to
+// the egress, not the key, so the key is left ready for another exit.
+func (p *keyPool) report(log *slog.Logger, key string, status int, body []byte, retryAfter time.Duration) {
+	if status >= 200 && status < 300 {
+		p.mu.Lock()
+		delete(p.cooling, key)
+		delete(p.failures, key)
+		delete(p.lastErr, key)
+		p.mu.Unlock()
+		return
+	}
+	if failure.IsNetworkAbuseBlock(status, body) {
+		return
+	}
 	duration := time.Duration(0)
 	reason := ""
 	switch {
-	case status == http.StatusTooManyRequests:
-		duration = 10 * time.Minute
-		if retryAfter > 0 {
-			duration = retryAfter
-			if duration < time.Minute {
-				duration = time.Minute
-			}
-			if duration > 15*time.Minute {
-				duration = 15 * time.Minute
-			}
+	case failure.IsQuotaOrRateLimit(status, body):
+		p.mu.Lock()
+		p.failures[key]++
+		failures := p.failures[key]
+		p.mu.Unlock()
+		const base = 5 * time.Minute
+		const ceiling = 15 * time.Minute
+		duration = base * time.Duration(1<<min(failures-1, 3))
+		if duration > ceiling {
+			duration = ceiling
+		}
+		if retryAfter > duration {
+			duration = min(retryAfter, ceiling)
+		}
+		if duration < time.Minute {
+			duration = time.Minute
 		}
 		reason = "rate limited"
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		duration = 30 * time.Minute
 		reason = "key rejected"
-	case status >= 200 && status < 300:
-		p.mu.Lock()
-		delete(p.cooling, key)
-		delete(p.lastErr, key)
-		p.mu.Unlock()
-		return
 	default:
 		return
 	}
 	p.mu.Lock()
-	p.cooling[key] = time.Now().Add(duration)
+	until := time.Now().Add(duration)
+	if until.After(p.cooling[key]) {
+		p.cooling[key] = until
+	}
 	p.lastErr[key] = reason
 	p.mu.Unlock()
 	if log != nil {
@@ -226,13 +265,78 @@ func (r *Registry) Start(ctx context.Context) {
 	}()
 }
 
-// Models returns the current catalog sorted by public ID.
+// Models returns the live catalog sorted by public ID. Models marked dead by
+// passive liveness tracking stay hidden until their TTL expires or a refresh
+// resets their state.
 func (r *Registry) Models() []Model {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	out := make([]Model, len(r.models))
 	copy(out, r.models)
-	return out
+	r.mu.RUnlock()
+	now := time.Now()
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	live := out[:0]
+	for _, model := range out {
+		if h := r.health[model.ID]; h != nil && h.deadUntil.After(now) {
+			continue
+		}
+		live = append(live, model)
+	}
+	return live
+}
+
+// IsAlive reports whether a model is not currently marked dead. The metadata
+// stays available through Lookup so dead entries can still be reported and
+// shown in diagnostics.
+func (r *Registry) IsAlive(id string) bool {
+	now := time.Now()
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	h := r.health[id]
+	return h == nil || !h.deadUntil.After(now)
+}
+
+// DeadUntil returns when a dead model becomes eligible again, or zero when the
+// model is alive.
+func (r *Registry) DeadUntil(id string) time.Time {
+	now := time.Now()
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	h := r.health[id]
+	if h == nil || !h.deadUntil.After(now) {
+		return time.Time{}
+	}
+	return h.deadUntil
+}
+
+// ReportSuccess clears the passive liveness failures of a model.
+func (r *Registry) ReportSuccess(id string) {
+	r.healthMu.Lock()
+	delete(r.health, id)
+	r.healthMu.Unlock()
+}
+
+// ReportDead records one missing-model answer. After deadModelThreshold
+// consecutive failures the model is hidden for deadModelTTL.
+func (r *Registry) ReportDead(id string) {
+	now := time.Now()
+	r.healthMu.Lock()
+	h := r.health[id]
+	if h == nil {
+		h = &modelHealth{}
+		r.health[id] = h
+	}
+	h.failures++
+	if h.failures < deadModelThreshold {
+		r.healthMu.Unlock()
+		return
+	}
+	h.deadUntil = now.Add(deadModelTTL)
+	r.healthMu.Unlock()
+	if r.log != nil {
+		r.log.Warn("keyless model marked dead", "component", "keyless", "model", id, "failures", h.failures, "ttl", deadModelTTL.Round(time.Second))
+	}
 }
 
 // Lookup finds a model by its prefixed public ID.
@@ -253,15 +357,20 @@ func (r *Registry) HasPrefix(id string) bool {
 	return false
 }
 
-// Endpoint returns the chat completions URL, extra headers, a body sanitizer
-// and a report callback that cools the used API key when the upstream rejects
-// or rate limits it. The callback may be nil. Without a usable key the request
-// carries no Authorization header and uses the anonymous quota.
-func (r *Registry) Endpoint(model Model) (string, http.Header, func(map[string]any), func(int, time.Duration)) {
+// Endpoint returns the chat completions URL, extra headers, a body sanitizer,
+// a report callback that cools the used API key when the upstream rejects or
+// rate limits it, and a credential scope ("anon" or "key:<id>"). The callback
+// may be nil. Without a usable key the request carries no Authorization header
+// and uses the anonymous quota.
+func (r *Registry) Endpoint(model Model) (string, http.Header, func(map[string]any), func(int, []byte, time.Duration), string) {
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	headers.Set("Accept", "application/json, text/event-stream")
 	headers.Set("User-Agent", "proxy-llm/1.0")
+	headers.Set("Cache-Control", "no-cache")
+	// A fresh request id per attempt keeps one request from sharing an
+	// upstream dedup/rate-limit identity with another after a retry.
+	headers.Set("X-Request-Id", newRequestID())
 	var endpoint string
 	var transform func(map[string]any)
 	switch model.Provider {
@@ -286,11 +395,11 @@ func (r *Registry) Endpoint(model Model) (string, http.Header, func(map[string]a
 		endpoint = r.cfg.Horde.BaseURL + "/chat/completions"
 		headers.Set("Authorization", "Bearer 0000000000")
 	default:
-		return "", headers, nil, nil
+		return "", headers, nil, nil, ""
 	}
 	pool := r.keys[model.Provider]
 	if pool == nil {
-		return endpoint, headers, transform, nil
+		return endpoint, headers, transform, nil, "anon"
 	}
 	key, ok := pool.pick()
 	if !ok {
@@ -298,17 +407,30 @@ func (r *Registry) Endpoint(model Model) (string, http.Header, func(map[string]a
 			// No usable key: fall back to the provider's anonymous quota.
 			headers.Del("Authorization")
 		}
-		return endpoint, headers, transform, nil
+		return endpoint, headers, transform, nil, "anon"
 	}
 	headers.Set("Authorization", "Bearer "+key)
-	return endpoint, headers, transform, func(status int, retryAfter time.Duration) {
-		pool.report(r.log, key, status, retryAfter)
+	return endpoint, headers, transform, func(status int, body []byte, retryAfter time.Duration) {
+		pool.report(r.log, key, status, body, retryAfter)
+	}, "key:" + config.KeyDisplayID(key)
+}
+
+func newRequestID() string {
+	var random [12]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return fmt.Sprintf("req-%d", time.Now().UnixNano())
 	}
+	return "req-" + hex.EncodeToString(random[:])
 }
 
 // Refresh reloads every enabled provider catalog in parallel. A failed fetch
-// keeps that provider's previous models.
+// keeps that provider's previous models. Concurrent triggers (ticker and an
+// explicit refresh) collapse into the refresh already running.
 func (r *Registry) Refresh(ctx context.Context) {
+	if !r.refreshMu.TryLock() {
+		return
+	}
+	defer r.refreshMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	client := &http.Client{Timeout: 20 * time.Second}
@@ -425,6 +547,17 @@ func (r *Registry) Refresh(ctx context.Context) {
 	r.replaceLocked(merged)
 	total := len(r.models)
 	r.mu.Unlock()
+	// A catalog refresh is fresh evidence that the provider still offers its
+	// models, so liveness counters start over for entries that survived.
+	r.healthMu.Lock()
+	for id := range r.health {
+		if _, stillPresent := merged[id]; !stillPresent {
+			delete(r.health, id)
+			continue
+		}
+		delete(r.health, id)
+	}
+	r.healthMu.Unlock()
 	r.log.Info("keyless catalog refreshed", "component", "keyless", "updated", refreshed, "total", total)
 }
 

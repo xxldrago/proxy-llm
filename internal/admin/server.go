@@ -307,6 +307,12 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		Upstream:      update.Upstream, Retry: update.Retry.RetryConfig, Models: update.Models.ModelsConfig, Performance: update.Performance, Logging: update.Logging.LoggingConfig, Prefer: update.Prefer,
 		Reasoning: reasoning,
 		WebUI:     config.WebUIConfig{Enabled: update.WebUI.Enabled, Listen: update.WebUI.Listen, Username: current.WebUI.Username, PasswordHash: current.WebUI.PasswordHash, SessionTTLMinutes: update.WebUI.SessionTTLMinutes},
+		// Provider, chain, relay and free-proxy settings are file-managed;
+		// keep them intact when the WebUI saves unrelated fields.
+		Providers:   current.Providers,
+		FreeProxies: current.FreeProxies,
+		Relay:       current.Relay,
+		Chain:       current.Chain,
 	}
 	result, err := a.manager.Update(func(latest *config.Config) error {
 		if !a.sessionValid(sessionID(r), *latest) {

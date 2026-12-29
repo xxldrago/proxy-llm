@@ -10,7 +10,7 @@
   "warp": {
     "enabled": true,
     "proxy_fallback": true,
-    "pool_size": 4,
+    "pool_size": 16,
     "stack": "ipv6",
     "source_ipv6": ""
   },
@@ -45,7 +45,21 @@
     "health_concurrency": 300,
     "health_timeout_seconds": 8,
     "health_url": "https://www.cloudflare.com/cdn-cgi/trace",
-    "egress_order": ["warp", "free_proxy", "direct"]
+    "egress_order": ["warp", "free_proxy", "relay", "direct"]
+  },
+  // Optional user-owned relays (bansos-router style): the chat request is
+  // rewritten to the relay URL with x-relay-target / x-relay-path headers.
+  // Leave "relay" out of egress_order or set enabled=false to disable.
+  "relay": {
+    "enabled": false,
+    "urls": ["https://relay.example.com/relay"],
+    "allowed_targets": [
+      "https://api.kilocode.ai",
+      "https://api.llm7.io",
+      "https://llm7.io",
+      "https://oai.endpoints.kepler.ai.cloud.ovh.net",
+      "https://text.pollinations.ai"
+    ]
   },
   // Extra upstreams: Kilo, LLM7, OVH, Pollinations, FLM, APIsFreeLLM and AI-Horde are keyless; Freebuff needs auth tokens.
   "providers": {
@@ -147,7 +161,12 @@
     "auto_failover": true,
     "max_failover_models": 8,
     "model_cooldown_seconds": 60,
-    "egress_retries": 5
+    "egress_retries": 2,
+    "provider_backoff": {
+      "threshold": 6,
+      "base_seconds": 60,
+      "max_seconds": 900
+    }
   },
   "upstream": {
     "zen": "https://opencode.ai/zen",

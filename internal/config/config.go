@@ -54,6 +54,7 @@ type Config struct {
 	Reasoning         ReasoningConfig              `json:"reasoning"`
 	Providers         ProvidersConfig              `json:"providers"`
 	FreeProxies       FreeProxyConfig              `json:"free_proxies"`
+	Relay             RelayConfig                  `json:"relay"`
 	Chain             ChainConfig                  `json:"chain"`
 
 	effectiveProxies []string
@@ -556,6 +557,9 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if err := normalizeProviders(&cfg.Providers); err != nil {
 		return Config{}, err
 	}
+	if err := normalizeRelay(&cfg.Relay, cfg.Providers); err != nil {
+		return Config{}, err
+	}
 	if err := normalizeFreeProxies(&cfg.FreeProxies); err != nil {
 		return Config{}, err
 	}
@@ -755,6 +759,12 @@ func Clone(cfg Config) Config {
 	cfg.Providers.Freebuff.AuthTokens = append([]string(nil), cfg.Providers.Freebuff.AuthTokens...)
 	cfg.FreeProxies.Sources = append([]string(nil), cfg.FreeProxies.Sources...)
 	cfg.FreeProxies.EgressOrder = append([]string(nil), cfg.FreeProxies.EgressOrder...)
+	cfg.Relay.URLs = append([]string(nil), cfg.Relay.URLs...)
+	cfg.Relay.AllowedTargets = append([]string(nil), cfg.Relay.AllowedTargets...)
+	if cfg.Relay.Enabled != nil {
+		enabled := *cfg.Relay.Enabled
+		cfg.Relay.Enabled = &enabled
+	}
 	if cfg.Chain.Aliases != nil {
 		aliases := make(map[string][]string, len(cfg.Chain.Aliases))
 		for alias, list := range cfg.Chain.Aliases {

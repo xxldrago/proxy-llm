@@ -24,6 +24,7 @@ import (
 
 	"opencode2api/internal/config"
 	"opencode2api/internal/egress"
+	"opencode2api/internal/failure"
 	"opencode2api/internal/freebuff"
 	"opencode2api/internal/freeproxy"
 	"opencode2api/internal/gateway"
@@ -44,9 +45,68 @@ type Handler struct {
 	keyless  *keyless.Registry
 	freebuff *freebuff.Manager
 
-	cooldownMu sync.Mutex
-	cooldowns  map[string]time.Time
+	stateMu sync.Mutex
+	states  map[cooldownKey]*pairState
+
+	providerBackoff providerBackoffConfig
+	breakers        map[string]*providerBreaker
 }
+
+// cooldownKey scopes a cooldown to one model and one egress exit or credential.
+// A rate limit on one WARP exit, proxy or API key must not park the model for
+// every other exit and key.
+type cooldownKey struct {
+	model string
+	scope string
+}
+
+// pairState tracks the cooldown of one cooldownKey. While probing is true one
+// request owns the half-open probe and parallel requests wait for its outcome
+// instead of sending duplicate attempts to the same failing model/egress pair.
+type pairState struct {
+	until    time.Time
+	probing  bool
+	done     chan struct{}
+	failures int
+}
+
+type attemptPermit int
+
+const (
+	permitNormal attemptPermit = iota
+	permitProbe
+	permitParked
+	permitCanceled
+)
+
+const opencodeScope = "opencode"
+
+// providerBackoffConfig is the parsed per-provider circuit breaker. A zero
+// threshold leaves the breaker disabled (the previous behavior).
+type providerBackoffConfig struct {
+	threshold int
+	base      time.Duration
+	max       time.Duration
+}
+
+// providerBreaker tracks consecutive failures of one keyless provider. A
+// tripped breaker opens for an exponentially growing window; once it expires,
+// exactly one request probes the provider while the rest skip it.
+type providerBreaker struct {
+	consecutive int
+	strikes     int
+	until       time.Time
+	probing     bool
+	done        chan struct{}
+}
+
+type providerOutcome int
+
+const (
+	providerSuccess providerOutcome = iota
+	providerNeutral
+	providerFailure
+)
 
 // New builds the chain handler from the initial configuration. Provider
 // catalogs and the free proxy pool start with Start.
@@ -72,14 +132,33 @@ func New(manager *gateway.RuntimeController, logger *slog.Logger) *Handler {
 		}, logger)
 	}
 	return &Handler{
-		manager:   manager,
-		inner:     manager.Handler(),
-		log:       logger,
-		egress:    egress.New(manager.WarpPool, proxies),
-		proxies:   proxies,
-		keyless:   keyless.New(cfg.Providers, logger),
-		freebuff:  fb,
-		cooldowns: map[string]time.Time{},
+		manager: manager,
+		inner:   manager.Handler(),
+		log:     logger,
+		egress: egress.NewWithOptions(manager.WarpPool, proxies, egress.Options{
+			FailureCooldown: time.Duration(cfg.Performance.FailureCooldownSeconds) * time.Second,
+			FreeTierBlock:   time.Duration(cfg.Performance.FreeTierBlockSeconds) * time.Second,
+			RelayURLs:       cfg.Relay.ActiveURLs(),
+			RelayTargets:    cfg.Relay.AllowedTargets,
+			Logger:          logger,
+		}),
+		proxies:         proxies,
+		keyless:         keyless.New(cfg.Providers, logger),
+		freebuff:        fb,
+		states:          map[cooldownKey]*pairState{},
+		providerBackoff: providerBackoffFromConfig(cfg.Chain.ProviderBackoff),
+		breakers:        map[string]*providerBreaker{},
+	}
+}
+
+func providerBackoffFromConfig(cfg *config.ProviderBackoffConfig) providerBackoffConfig {
+	if cfg == nil {
+		return providerBackoffConfig{}
+	}
+	return providerBackoffConfig{
+		threshold: cfg.Threshold,
+		base:      time.Duration(cfg.BaseSeconds) * time.Second,
+		max:       time.Duration(cfg.MaxSeconds) * time.Second,
 	}
 }
 
@@ -243,32 +322,71 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, extern
 		return
 	}
 	stream, _ := payload["stream"].(bool)
+	_, publicIsAlias := cfg.Chain.Aliases[publicModel]
 	var lastStatus int
 	var lastBody []byte
 	var soonest time.Time
-	for _, candidate := range candidates {
-		if until, parked := h.parked(candidate); parked {
-			if soonest.IsZero() || until.Before(soonest) {
-				soonest = until
-			}
-			continue
+	recordSoonest := func(until time.Time) {
+		if !until.IsZero() && (soonest.IsZero() || until.Before(soonest)) {
+			soonest = until
 		}
+	}
+	for index, candidate := range candidates {
 		kind, ok := h.resolveKind(candidate)
 		if !ok {
 			continue
+		}
+		if kind == "keyless" {
+			if !h.keyless.IsAlive(candidate) {
+				recordSoonest(h.keyless.DeadUntil(candidate))
+				continue
+			}
+			// A fallback model (or an alias target) that cannot fit the
+			// estimated prompt plus requested output is skipped before any
+			// upstream request is spent on it.
+			if index > 0 || publicIsAlias {
+				if model, found := h.keyless.Lookup(candidate); found && !modelFitsContext(model, payload) {
+					h.log.Debug("skipping keyless candidate whose context window is too small", "component", "chain", "model", candidate, "context_window", model.ContextWindow)
+					continue
+				}
+			}
 		}
 		if !h.fits(candidate, kind, payload) {
 			continue
 		}
 		if kind == "opencode" {
-			result := h.tryInner(w, r, payload, stream, external, candidate, cfg)
+			key := cooldownKey{model: candidate, scope: opencodeScope}
+			permit, until := h.enterAttempt(r.Context(), key)
+			switch permit {
+			case permitParked:
+				recordSoonest(until)
+				continue
+			case permitCanceled:
+				return
+			}
+			probe := permit == permitProbe
+			onCommit := func() {
+				if probe {
+					h.finishProbe(key, 0)
+				}
+			}
+			result := h.tryInner(w, r, payload, stream, external, candidate, cfg, onCommit)
 			if result.success {
+				if probe {
+					h.finishProbe(key, 0)
+				}
 				return
 			}
 			if result.clientCanceled {
+				if probe {
+					h.finishProbe(key, 0)
+				}
 				return
 			}
 			if result.status == http.StatusNotFound {
+				if probe {
+					h.finishProbe(key, 0)
+				}
 				message := "model was not found in the upstream catalog"
 				if len(result.bodySnippet) > 0 {
 					message = snippet(result.bodySnippet, 400)
@@ -276,67 +394,272 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, extern
 				wire.WriteError(w, external, http.StatusNotFound, message, "model_not_found", "model")
 				return
 			}
+			if result.reason == "deterministic_client_rejection" {
+				if probe {
+					h.finishProbe(key, 0)
+				}
+				// An alias target that is too small for the request is a bad
+				// chain selection, not a client error: try the next model.
+				if !(result.contextLength && (publicIsAlias || index > 0)) {
+					writeClientRejection(w, external, result.status, result.bodySnippet)
+					return
+				}
+				lastStatus, lastBody = result.status, result.bodySnippet
+				h.log.Info("model context window too small; switching to next model",
+					"component", "chain", "model", candidate, "provider", kind, "status", result.status, "reason", "context_length_exceeded")
+				continue
+			}
 			lastStatus, lastBody = result.status, result.bodySnippet
-			h.park(candidate, result.cooldown(cfg), result.reason)
+			cooldown := result.cooldown(cfg)
+			if probe {
+				h.finishProbe(key, cooldown)
+			} else {
+				h.park(key, cooldown, result.reason)
+			}
+			h.log.Info("model attempt failed; switching to next model",
+				"component", "chain", "model", candidate, "provider", kind, "scope", key.scope, "status", result.status, "reason", result.reason, "cooldown", cooldown.Round(time.Second))
 			if result.committed {
 				return
 			}
 			continue
 		}
+
+		// Keyless providers and Freebuff: apply the optional provider circuit
+		// breaker and walk fresh egress exits within one request.
+		provider := h.providerForCandidate(candidate, kind)
+		permit, until := h.enterProvider(r.Context(), provider)
+		switch permit {
+		case permitParked:
+			recordSoonest(until)
+			continue
+		case permitCanceled:
+			return
+		}
+		providerProbe := permit == permitProbe
+		providerFinished := false
+		providerRecorded := false
+		finishProviderSuccess := func() {
+			if providerFinished {
+				return
+			}
+			providerFinished = true
+			providerRecorded = true
+			h.finishProvider(provider, providerProbe, providerSuccess)
+		}
+		finishProviderNeutral := func() {
+			if providerFinished {
+				return
+			}
+			providerFinished = true
+			providerRecorded = true
+			h.finishProvider(provider, providerProbe, providerNeutral)
+		}
+		recordProviderFailure := func(reason string, status int) bool {
+			if providerFinished {
+				return false
+			}
+			providerRecorded = true
+			pause, tripped := h.finishProvider(provider, providerProbe, providerFailure)
+			if tripped {
+				providerFinished = true
+				h.log.Warn("provider circuit breaker opened", "component", "chain", "provider", provider, "model", candidate, "status", status, "reason", reason, "paused_for", pause.Round(time.Second))
+			}
+			return tripped
+		}
+
 		var result attemptResult
-		skip := map[string]bool{}
+		tried := map[string]bool{}
 		transportFailures := map[string]int{}
-		totalAttempts := cfg.Chain.EgressRetries * len(cfg.FreeProxies.EgressOrder)
-		if totalAttempts < 1 {
-			totalAttempts = 1
+		skipKind := map[string]bool{}
+		anyAttempt := false
+		stopAll := false
+		order := cfg.FreeProxies.EgressOrder
+		if len(order) == 0 {
+			order = []string{"direct"}
 		}
-		if totalAttempts > 15 {
-			totalAttempts = 15
-		}
-		for attempt := 0; attempt < totalAttempts; attempt++ {
-			route, err := h.egress.Acquire(cfg.FreeProxies.EgressOrder, skip, attempt)
-			if err != nil {
+		for _, routeKind := range order {
+			if stopAll {
 				break
 			}
-			result = h.tryProvisioned(w, r, payload, stream, external, publicModel, candidate, kind, route, cfg)
-			route.Close()
-			route.Report(result.status, result.bodySnippet, result.retryAfter, result.transportErr)
-			if result.success {
-				return
+			if skipKind[routeKind] {
+				continue
 			}
-			if result.clientCanceled {
-				return
+			budget := cfg.Chain.EgressRetries
+			if budget < 1 {
+				budget = 1
 			}
-			if result.committed {
-				return
+			if routeKind == "direct" {
+				budget = 1
 			}
-			lastStatus, lastBody = result.status, result.bodySnippet
-			if !result.success && !result.clientCanceled {
-				h.log.Warn("chain attempt failed", "component", "chain", "model", candidate, "provider", kind, "egress", route.Kind, "egress_name", route.Name, "status", result.status, "reason", result.reason, "transport_error", result.transportErr, "error", result.errDetail)
-			}
-			if result.transportErr {
-				transportFailures[route.Kind]++
-				// WARP exits usually fail the same way for an upstream they cannot
-				// reach; free proxies get one rotation before the kind is skipped.
-				// Either way the next egress kind (direct) is tried in time.
-				if route.Kind == "warp" || transportFailures[route.Kind] >= 2 {
-					skip[route.Kind] = true
+			for attempt := 0; attempt < budget; attempt++ {
+				if r.Context().Err() != nil {
+					if providerProbe && !providerFinished {
+						h.cancelProviderAttempt(provider, providerProbe)
+					}
+					return
+				}
+				route, err := h.egress.AcquireKind(routeKind, tried)
+				if err != nil {
+					// No fresh exit of this kind is left (or no egress at
+					// all): this is not an upstream limit and must not park
+					// the model.
+					break
+				}
+				tried[route.Key()] = true
+				prepared, prepErr := h.prepareProvisioned(payload, stream, external, candidate, kind, cfg)
+				if prepErr != nil {
+					route.Close()
+					result = *prepErr
+					lastStatus, lastBody = result.status, result.bodySnippet
+					finishProviderNeutral()
+					if result.reason == "request_conversion_error" || result.reason == "encode_error" {
+						writeClientRejection(w, external, result.status, result.bodySnippet)
+						return
+					}
+					stopAll = true
+					break
+				}
+				key := cooldownKey{model: candidate, scope: scopeForRoute(route, prepared.credential)}
+				pairPermit, pairUntil := h.enterAttempt(r.Context(), key)
+				switch pairPermit {
+				case permitParked:
+					route.Close()
+					recordSoonest(pairUntil)
+					continue
+				case permitCanceled:
+					route.Close()
+					if providerProbe && !providerFinished {
+						h.cancelProviderAttempt(provider, providerProbe)
+					}
+					return
+				}
+				pairProbe := pairPermit == permitProbe
+				anyAttempt = true
+				onCommit := func() {
+					if pairProbe {
+						h.finishProbe(key, 0)
+					}
+				}
+				result = h.tryPrepared(w, r, prepared, stream, external, publicModel, candidate, route, cfg, onCommit)
+				route.Close()
+				route.Report(result.status, result.bodySnippet, result.retryAfter, result.transportErr)
+				if result.success {
+					if pairProbe {
+						h.finishProbe(key, 0)
+					}
+					if kind == "keyless" {
+						h.keyless.ReportSuccess(candidate)
+					}
+					finishProviderSuccess()
+					return
+				}
+				if result.clientCanceled {
+					if pairProbe {
+						h.finishProbe(key, 0)
+					}
+					if providerProbe && !providerFinished {
+						h.cancelProviderAttempt(provider, providerProbe)
+					}
+					return
+				}
+				if result.reason == "model_not_found" || result.reason == "unknown_model" {
+					if kind == "keyless" {
+						h.keyless.ReportDead(candidate)
+					}
+				}
+				if result.reason == "capability_mismatch" {
+					// The model lacks tools/vision for this request; another
+					// model can still serve it and the provider is healthy.
+					if pairProbe {
+						h.finishProbe(key, 0)
+					}
+					finishProviderNeutral()
+					lastStatus, lastBody = result.status, result.bodySnippet
+					h.log.Info("model does not support the requested capability; switching to next model",
+						"component", "chain", "model", candidate, "provider", kind, "status", result.status, "reason", result.reason)
+					stopAll = true
+					break
+				}
+				if result.reason == "deterministic_client_rejection" {
+					if result.contextLength && (publicIsAlias || index > 0) {
+						// A smaller fallback (or alias target) cannot hold the
+						// request; try the next model instead of returning 400.
+						if pairProbe {
+							h.finishProbe(key, 0)
+						}
+						finishProviderNeutral()
+						lastStatus, lastBody = result.status, result.bodySnippet
+						h.log.Info("model context window too small; switching to next model",
+							"component", "chain", "model", candidate, "provider", kind, "status", result.status, "reason", "context_length_exceeded")
+						stopAll = true
+						break
+					}
+					if pairProbe {
+						h.finishProbe(key, 0)
+					}
+					finishProviderNeutral()
+					writeClientRejection(w, external, result.status, result.bodySnippet)
+					return
+				}
+				lastStatus, lastBody = result.status, result.bodySnippet
+				h.log.Warn("chain attempt failed", "component", "chain", "model", candidate, "provider", kind, "scope", key.scope, "egress", route.Kind, "egress_name", route.Name, "status", result.status, "reason", result.reason, "transport_error", result.transportErr, "error", result.errDetail)
+				cooldown := result.cooldown(cfg)
+				if pairProbe {
+					h.finishProbe(key, cooldown)
+				} else {
+					h.park(key, cooldown, result.reason)
+				}
+				if result.committed {
+					return
+				}
+				neutral := result.reason == "deterministic_client_rejection" ||
+					result.reason == "capability_mismatch" ||
+					result.reason == "model_not_found" || result.reason == "unknown_model" ||
+					result.reason == "request_conversion_error" || result.reason == "encode_error" ||
+					result.reason == "request_error" || result.reason == "provider_not_configured" ||
+					result.reason == "waiting_room" || result.reason == "ip_blocked" ||
+					result.reason == "quota_or_rate_limit" ||
+					(!result.retryable && result.reason != "quota_or_rate_limit")
+				if neutral {
+					if !result.retryable {
+						finishProviderNeutral()
+						stopAll = true
+						break
+					}
+					// Exit/credential-scoped failures (IP block, quota) do
+					// not say anything about provider health; keep rotating
+					// exits without touching the breaker or closing a probe.
+					continue
+				}
+				if recordProviderFailure(result.reason, result.status) {
+					stopAll = true
+					break
+				}
+				if result.transportErr {
+					transportFailures[route.Kind]++
+					// WARP exits usually fail the same way for an upstream they
+					// cannot reach; free proxies get one rotation before the
+					// kind is skipped. Either way another egress kind follows.
+					if route.Kind == "warp" || transportFailures[route.Kind] >= 2 {
+						skipKind[route.Kind] = true
+						break
+					}
+				}
+				if !result.retryable {
+					stopAll = true
+					break
 				}
 			}
-			if !result.retryable {
-				break
+		}
+		if !providerFinished {
+			if anyAttempt && !providerRecorded {
+				finishProviderNeutral()
+			} else if !anyAttempt && providerProbe {
+				h.cancelProviderAttempt(provider, providerProbe)
 			}
 		}
-		cooldown := result.cooldown(cfg)
-		if result.status == http.StatusNotFound {
-			// A missing model will not appear in a cooldown window; skip it for
-			// this request only and leave it available for the next one.
-			cooldown = 0
-		} else {
-			h.park(candidate, cooldown, result.reason)
-		}
 		h.log.Info("model attempt failed; switching to next model",
-			"component", "chain", "model", candidate, "provider", kind, "status", result.status, "reason", result.reason, "cooldown", cooldown.Round(time.Second))
+			"component", "chain", "model", candidate, "provider", kind, "status", result.status, "reason", result.reason)
 	}
 	if r.Context().Err() != nil {
 		return
@@ -359,14 +682,50 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, extern
 	wire.WriteError(w, external, status, message, "chain_exhausted", "")
 }
 
+// writeClientRejection relays a deterministic 400/422 rejection immediately:
+// no other model or egress can make an invalid request valid.
+func writeClientRejection(w http.ResponseWriter, external wire.Protocol, status int, body []byte) {
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		status = http.StatusBadRequest
+	}
+	message := "request was rejected by the upstream as invalid"
+	if len(body) > 0 {
+		message = snippet(body, 2048)
+	}
+	wire.WriteError(w, external, status, message, "invalid_request_error", "")
+}
+
+// providerForCandidate maps a model to the circuit-breaker provider name.
+func (h *Handler) providerForCandidate(candidate, kind string) string {
+	switch kind {
+	case "freebuff":
+		return "freebuff"
+	case "keyless":
+		if model, ok := h.keyless.Lookup(candidate); ok && model.Provider != "" {
+			return model.Provider
+		}
+		return detailProvider(kind, candidate)
+	default:
+		return ""
+	}
+}
+
 // candidates returns the ordered public model IDs to try for publicModel, or
 // nil when the built-in gateway owns the request.
 func (h *Handler) candidates(cfg config.Config, publicModel string) []string {
 	if order, ok := cfg.Chain.Aliases[publicModel]; ok {
-		out := make([]string, 0, len(order))
+		limit := cfg.Chain.MaxFailoverModels
+		if limit < 1 {
+			limit = 8
+		}
+		out := make([]string, 0, min(limit, len(order)))
 		for _, candidate := range order {
-			if _, ok := h.resolveKind(candidate); ok {
-				out = append(out, candidate)
+			if _, ok := h.resolveKind(candidate); !ok {
+				continue
+			}
+			out = append(out, candidate)
+			if len(out) >= limit {
+				break
 			}
 		}
 		return out
@@ -480,29 +839,244 @@ func payloadHasImage(payload map[string]any) bool {
 	return false
 }
 
-func (h *Handler) parked(model string) (time.Time, bool) {
-	h.cooldownMu.Lock()
-	defer h.cooldownMu.Unlock()
-	until, ok := h.cooldowns[model]
-	if !ok {
-		return time.Time{}, false
+// scopeForRoute identifies one egress exit together with the credential that
+// carried an attempt. The credential is "anon", "key:<id>" or empty for
+// providers whose internal token rotation has its own cooldowns.
+func scopeForRoute(route *egress.Route, credential string) string {
+	scope := route.Key()
+	if credential != "" {
+		scope += "|" + credential
 	}
-	if !time.Now().Before(until) {
-		delete(h.cooldowns, model)
-		return time.Time{}, false
-	}
-	return until, true
+	return scope
 }
 
-func (h *Handler) park(model string, duration time.Duration, reason string) {
+// enterAttempt checks the cooldown of key and enforces single-flight probing
+// for a pair whose cooldown has expired. Parked pairs return permitParked,
+// a half-open pair lets exactly one request probe it and makes the others wait
+// for that probe to finish, and a fresh pair returns permitNormal.
+func (h *Handler) enterAttempt(ctx context.Context, key cooldownKey) (attemptPermit, time.Time) {
+	for {
+		if ctx.Err() != nil {
+			return permitCanceled, time.Time{}
+		}
+		now := time.Now()
+		h.stateMu.Lock()
+		st := h.states[key]
+		if st != nil && now.Before(st.until) {
+			until := st.until
+			h.stateMu.Unlock()
+			return permitParked, until
+		}
+		if st != nil {
+			if st.probing {
+				done := st.done
+				h.stateMu.Unlock()
+				select {
+				case <-ctx.Done():
+					return permitCanceled, time.Time{}
+				case <-done:
+				}
+				continue
+			}
+			st.probing = true
+			st.done = make(chan struct{})
+			h.stateMu.Unlock()
+			return permitProbe, time.Time{}
+		}
+		h.stateMu.Unlock()
+		return permitNormal, time.Time{}
+	}
+}
+
+// park cools one model/egress pair down without affecting other exits or keys.
+// Repeated failures of the same pair double the cooldown up to cooldownCeiling
+// (or the supplied duration when it is already longer, such as an IP block).
+func (h *Handler) park(key cooldownKey, duration time.Duration, reason string) {
 	if duration <= 0 {
 		return
 	}
-	h.cooldownMu.Lock()
-	defer h.cooldownMu.Unlock()
-	until := time.Now().Add(duration)
-	if until.After(h.cooldowns[model]) {
-		h.cooldowns[model] = until
+	now := time.Now()
+	h.stateMu.Lock()
+	h.parkLocked(key, duration)
+	h.sweepLocked(now)
+	h.stateMu.Unlock()
+}
+
+func (h *Handler) parkLocked(key cooldownKey, duration time.Duration) time.Duration {
+	now := time.Now()
+	st := h.states[key]
+	if st == nil {
+		st = &pairState{}
+		h.states[key] = st
+	}
+	st.failures++
+	delay := duration * time.Duration(1<<min(st.failures-1, 3))
+	ceiling := cooldownCeiling
+	if duration > ceiling {
+		ceiling = duration
+	}
+	if delay > ceiling {
+		delay = ceiling
+	}
+	if until := now.Add(delay); until.After(st.until) {
+		st.until = until
+	}
+	return delay
+}
+
+// finishProbe completes the single-flight probe of key. A positive duration
+// keeps the pair parked; zero marks the probe successful (or un-parkable) and
+// releases the state so normal traffic can resume.
+func (h *Handler) finishProbe(key cooldownKey, duration time.Duration) {
+	now := time.Now()
+	h.stateMu.Lock()
+	st := h.states[key]
+	if st == nil || !st.probing {
+		h.stateMu.Unlock()
+		return
+	}
+	if duration > 0 {
+		h.parkLocked(key, duration)
+		st = h.states[key]
+		st.probing = false
+		if st.done != nil {
+			close(st.done)
+			st.done = nil
+		}
+	} else {
+		if st.done != nil {
+			close(st.done)
+			st.done = nil
+		}
+		delete(h.states, key)
+	}
+	h.sweepLocked(now)
+	h.stateMu.Unlock()
+}
+
+// enterProvider checks the optional per-provider circuit breaker. An open
+// breaker returns permitParked until its window expires; after expiry exactly
+// one request gets permitProbe while parallel callers wait for its outcome.
+func (h *Handler) enterProvider(ctx context.Context, provider string) (attemptPermit, time.Time) {
+	if provider == "" || h.providerBackoff.threshold < 1 {
+		return permitNormal, time.Time{}
+	}
+	for {
+		if ctx.Err() != nil {
+			return permitCanceled, time.Time{}
+		}
+		now := time.Now()
+		h.stateMu.Lock()
+		b := h.breakers[provider]
+		if b != nil && !b.until.IsZero() && now.Before(b.until) {
+			until := b.until
+			h.stateMu.Unlock()
+			return permitParked, until
+		}
+		if b != nil && !b.until.IsZero() {
+			if b.probing {
+				done := b.done
+				h.stateMu.Unlock()
+				select {
+				case <-ctx.Done():
+					return permitCanceled, time.Time{}
+				case <-done:
+				}
+				continue
+			}
+			b.probing = true
+			b.done = make(chan struct{})
+			h.stateMu.Unlock()
+			return permitProbe, time.Time{}
+		}
+		h.stateMu.Unlock()
+		return permitNormal, time.Time{}
+	}
+}
+
+// finishProvider records one attempt outcome for provider and reports whether
+// the breaker tripped. A successful or neutral outcome closes the breaker and
+// resets its strikes; a failure increments the consecutive counter, and a
+// failed half-open probe reopens it immediately with the next longer window.
+func (h *Handler) finishProvider(provider string, probe bool, outcome providerOutcome) (time.Duration, bool) {
+	if provider == "" || h.providerBackoff.threshold < 1 {
+		return 0, false
+	}
+	now := time.Now()
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	b := h.breakers[provider]
+	closeProbe := func() {
+		if b == nil {
+			return
+		}
+		b.probing = false
+		if b.done != nil {
+			close(b.done)
+			b.done = nil
+		}
+	}
+	switch outcome {
+	case providerSuccess:
+		closeProbe()
+		delete(h.breakers, provider)
+		return 0, false
+	case providerNeutral:
+		if b != nil {
+			b.consecutive = 0
+			b.until = time.Time{}
+			closeProbe()
+		}
+		return 0, false
+	}
+	if b == nil {
+		b = &providerBreaker{}
+		h.breakers[provider] = b
+	}
+	b.consecutive++
+	halfOpen := probe || b.probing || (!b.until.IsZero() && now.After(b.until))
+	if halfOpen || b.consecutive >= h.providerBackoff.threshold {
+		b.consecutive = 0
+		b.strikes++
+		pause := h.providerBackoff.base << min(b.strikes-1, 30)
+		if pause > h.providerBackoff.max || pause <= 0 {
+			pause = h.providerBackoff.max
+		}
+		b.until = now.Add(pause)
+		closeProbe()
+		return pause, true
+	}
+	return 0, false
+}
+
+// cancelProviderAttempt releases an unused half-open probe without counting a
+// strike, so a canceled client request does not keep the breaker stuck.
+func (h *Handler) cancelProviderAttempt(provider string, probe bool) {
+	if !probe || provider == "" || h.providerBackoff.threshold < 1 {
+		return
+	}
+	h.stateMu.Lock()
+	if b := h.breakers[provider]; b != nil && b.probing {
+		b.probing = false
+		if b.done != nil {
+			close(b.done)
+			b.done = nil
+		}
+	}
+	h.stateMu.Unlock()
+}
+
+// sweepLocked drops stale expired pairs so old WARP exit ids and proxy URLs do
+// not accumulate forever. The caller holds h.stateMu.
+func (h *Handler) sweepLocked(now time.Time) {
+	if len(h.states) < 256 {
+		return
+	}
+	cutoff := now.Add(-30 * time.Minute)
+	for key, st := range h.states {
+		if !st.probing && st.until.Before(cutoff) {
+			delete(h.states, key)
+		}
 	}
 }
 
@@ -515,6 +1089,7 @@ type attemptResult struct {
 	status         int
 	retryable      bool
 	transportErr   bool
+	contextLength  bool
 	retryAfter     time.Duration
 	reason         string
 	errDetail      string
@@ -523,21 +1098,45 @@ type attemptResult struct {
 
 const (
 	quotaCooldownFloor   = 5 * time.Minute
-	cooldownCeiling      = 15 * time.Minute
+	refusalCooldownFloor = 10 * time.Minute
+	cooldownCeiling      = 30 * time.Minute
 	transientCooldownMin = 30 * time.Second
 	transientCooldownMax = 60 * time.Second
 )
 
 // cooldown returns how long a failed model stays parked. A quota or
-// rate-limit failure parks the model for at least five minutes, longer when
-// the upstream sends a Retry-After hint. Other failures use the configured
+// rate-limit failure parks the model for at least five minutes, an auth or
+// policy refusal for at least ten minutes, longer when the upstream sends a
+// Retry-After hint. Other failures use the configured
 // model_cooldown_seconds clamped to 30-60 seconds. Retry-After wins over the
-// base value and the result is capped at 15 minutes.
+// base value and the result is capped at 30 minutes.
 func (r attemptResult) cooldown(cfg config.Config) time.Duration {
+	switch r.reason {
+	case "ip_blocked":
+		block := time.Duration(cfg.Performance.FreeTierBlockSeconds) * time.Second
+		if block <= 0 {
+			block = 15 * time.Minute
+		}
+		if r.retryAfter > block {
+			block = r.retryAfter
+		}
+		return block
+	case "deterministic_client_rejection", "capability_mismatch", "model_not_found", "unknown_model",
+		"request_conversion_error", "encode_error", "request_error", "provider_not_configured":
+		// The request itself is invalid or the model is absent; cooling a
+		// model/exit pair would only hide a client error and waste capacity.
+		return 0
+	}
+	if !r.retryable && r.reason != "quota_or_rate_limit" && r.reason != "waiting_room" {
+		return 0
+	}
 	var base time.Duration
-	if r.reason == "quota_or_rate_limit" {
+	switch r.reason {
+	case "quota_or_rate_limit":
 		base = quotaCooldownFloor
-	} else {
+	case "http_401", "http_403":
+		base = refusalCooldownFloor
+	default:
 		base = time.Duration(cfg.Chain.ModelCooldownSeconds) * time.Second
 		if base < transientCooldownMin {
 			base = transientCooldownMin
@@ -555,7 +1154,9 @@ func (r attemptResult) cooldown(cfg config.Config) time.Duration {
 	return base
 }
 
-var retryAfterBody = regexp.MustCompile(`(?i)retry[- ]?after[:= ]+(\d+)\s*(?:seconds|sec|s\b)?`)
+// retryAfterBody matches "Retry-After: 30", "retry after 45 seconds",
+// "retry in 2 minutes", "retry_after=500ms" and similar upstream messages.
+var retryAfterBody = regexp.MustCompile(`(?i)retry[-_ ]?(?:after|in)[:=\s]*(\d+(?:\.\d+)?)\s*(milliseconds?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|m)?\b`)
 
 func parseRetryAfter(value string) time.Duration {
 	value = strings.TrimSpace(value)
@@ -573,15 +1174,37 @@ func parseRetryAfter(value string) time.Duration {
 
 func retryAfterFromBody(body []byte) time.Duration {
 	match := retryAfterBody.FindSubmatch(body)
-	if len(match) == 2 {
-		if seconds, err := strconv.Atoi(string(match[1])); err == nil && seconds > 0 {
-			return time.Duration(seconds) * time.Second
-		}
+	if len(match) < 2 {
+		return 0
 	}
-	return 0
+	amount, err := strconv.ParseFloat(string(match[1]), 64)
+	if err != nil || amount <= 0 {
+		return 0
+	}
+	unit := ""
+	if len(match) > 2 {
+		unit = strings.ToLower(string(match[2]))
+	}
+	var duration time.Duration
+	switch {
+	case unit == "ms" || strings.HasPrefix(unit, "milli") || strings.HasPrefix(unit, "msec"):
+		duration = time.Duration(amount * float64(time.Millisecond))
+	case strings.HasPrefix(unit, "m"):
+		duration = time.Duration(amount * float64(time.Minute))
+	default:
+		duration = time.Duration(amount * float64(time.Second))
+	}
+	if duration < time.Millisecond {
+		return 0
+	}
+	return duration
 }
 
 // classifyFailure fills retryable/retryAfter/reason from a non-2xx status.
+// Network abuse 403s and deterministic 400/422 request rejections are kept
+// separate from quota/rate-limit answers: the former is scoped to the exit IP,
+// the second will fail on every exit and credential, and only the quota class
+// should rotate exits/keys and park the model pair.
 func classifyFailure(result *attemptResult, status int, header http.Header, body []byte) {
 	result.status = status
 	result.bodySnippet = snippetBytes(body, 2048)
@@ -590,10 +1213,38 @@ func classifyFailure(result *attemptResult, status int, header http.Header, body
 	} else if retryAfter := retryAfterFromBody(body); retryAfter > 0 {
 		result.retryAfter = retryAfter
 	}
-	lower := strings.ToLower(string(body))
-	quota := status == http.StatusTooManyRequests || status == http.StatusPaymentRequired ||
-		strings.Contains(lower, "quota") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "rate_limit") ||
-		strings.Contains(lower, "free usage limit") || strings.Contains(lower, "usage limit") || strings.Contains(lower, "credit")
+	if failure.IsNetworkAbuseBlock(status, body) {
+		result.reason = "ip_blocked"
+		result.retryable = true
+		return
+	}
+	if failure.IsMissingModel(status, body) {
+		result.reason = "model_not_found"
+		result.retryable = false
+		return
+	}
+	if failure.IsCapabilityMismatch(status, body) {
+		result.reason = "capability_mismatch"
+		result.retryable = true
+		return
+	}
+	if failure.IsContextLengthExceeded(status, body) {
+		result.reason = "deterministic_client_rejection"
+		result.contextLength = true
+		result.retryable = false
+		return
+	}
+	if failure.IsDeterministicClientResponse(status, body) {
+		result.reason = "deterministic_client_rejection"
+		result.retryable = false
+		return
+	}
+	if status == http.StatusNotFound {
+		result.reason = "model_not_found"
+		result.retryable = false
+		return
+	}
+	quota := failure.IsQuotaOrRateLimit(status, body)
 	result.reason = fmt.Sprintf("http_%d", status)
 	if quota {
 		result.reason = "quota_or_rate_limit"
@@ -609,7 +1260,7 @@ func classifyFailure(result *attemptResult, status int, header http.Header, body
 // tryInner calls the built-in OpenCode gateway for an OpenCode model and
 // captures the response until it is clearly successful (or starts streaming),
 // so a rate-limited reply can still fail over to the next chain model.
-func (h *Handler) tryInner(w http.ResponseWriter, r *http.Request, payload map[string]any, stream bool, external wire.Protocol, candidate string, cfg config.Config) attemptResult {
+func (h *Handler) tryInner(w http.ResponseWriter, r *http.Request, payload map[string]any, stream bool, external wire.Protocol, candidate string, cfg config.Config, onCommit func()) attemptResult {
 	clone := make(map[string]any, len(payload))
 	for key, value := range payload {
 		clone[key] = value
@@ -625,6 +1276,7 @@ func (h *Handler) tryInner(w http.ResponseWriter, r *http.Request, payload map[s
 	req.Header = r.Header.Clone()
 	req.Header.Set("Content-Type", "application/json")
 	capture := newStreamCaptureWriter(w, stream)
+	capture.onCommit = onCommit
 	h.inner.ServeHTTP(capture, req)
 	if capture.committed {
 		result := attemptResult{success: capture.failedAtStart == false, committed: true, status: capture.status}
@@ -662,9 +1314,69 @@ func (h *Handler) tryInner(w http.ResponseWriter, r *http.Request, payload map[s
 	return result
 }
 
-// tryProvisioned sends the request to a keyless or Freebuff model through one
-// egress route and relays a successful response to the client.
-func (h *Handler) tryProvisioned(w http.ResponseWriter, r *http.Request, payload map[string]any, stream bool, external wire.Protocol, publicModel, candidate, kind string, route *egress.Route, cfg config.Config) attemptResult {
+// preparedAttempt is one keyless or Freebuff request prepared before an egress
+// route is bound to it, so its credential scope can be checked against the
+// model/egress cooldown table first.
+type preparedAttempt struct {
+	kind       string
+	credential string
+
+	freebuffPayload map[string]any
+
+	model     keyless.Model
+	endpoint  string
+	headers   http.Header
+	reportKey func(int, []byte, time.Duration)
+	encoded   []byte
+}
+
+// prepareProvisioned resolves the provider model, selects an API key and
+// encodes the outbound request without touching the network.
+func (h *Handler) prepareProvisioned(payload map[string]any, stream bool, external wire.Protocol, candidate, kind string, cfg config.Config) (*preparedAttempt, *attemptResult) {
+	if kind == "freebuff" {
+		payloadCopy := make(map[string]any, len(payload))
+		for key, value := range payload {
+			payloadCopy[key] = value
+		}
+		payloadCopy["model"] = candidate
+		chatPayload, err := wire.PrepareRequest(external, wire.Chat, payloadCopy, cfg.Providers.Freebuff.BaseURL)
+		if err != nil {
+			return nil, &attemptResult{status: http.StatusBadRequest, reason: "request_conversion_error"}
+		}
+		return &preparedAttempt{kind: kind, freebuffPayload: chatPayload}, nil
+	}
+
+	model, ok := h.keyless.Lookup(candidate)
+	if !ok {
+		return nil, &attemptResult{status: http.StatusNotFound, reason: "unknown_model"}
+	}
+	chatPayload, err := wire.PrepareRequest(external, wire.Chat, payload, cfg.Providers.Kilo.BaseURL)
+	if err != nil {
+		return nil, &attemptResult{status: http.StatusBadRequest, reason: "request_conversion_error"}
+	}
+	chatPayload["model"] = model.UpstreamID
+	chatPayload["stream"] = stream
+	clampRequestMaxTokens(chatPayload, model)
+	endpoint, headers, transform, reportKey, credential := h.keyless.Endpoint(model)
+	if endpoint == "" {
+		return nil, &attemptResult{status: http.StatusBadGateway, reason: "provider_not_configured"}
+	}
+	if transform != nil {
+		transform(chatPayload)
+	}
+	encoded, err := json.Marshal(chatPayload)
+	if err != nil {
+		return nil, &attemptResult{status: http.StatusBadRequest, reason: "encode_error"}
+	}
+	return &preparedAttempt{
+		kind: kind, credential: credential, model: model, endpoint: endpoint,
+		headers: headers, reportKey: reportKey, encoded: encoded,
+	}, nil
+}
+
+// tryPrepared sends a prepared keyless or Freebuff request through one egress
+// route and relays a successful response to the client.
+func (h *Handler) tryPrepared(w http.ResponseWriter, r *http.Request, prepared *preparedAttempt, stream bool, external wire.Protocol, publicModel, candidate string, route *egress.Route, cfg config.Config, onCommit func()) attemptResult {
 	timeout := time.Duration(cfg.Retry.TimeoutSeconds) * time.Second
 	if route.Kind == "free_proxy" && timeout > 15*time.Second {
 		// Dead public proxies must not hold the request for the full upstream
@@ -674,49 +1386,19 @@ func (h *Handler) tryProvisioned(w http.ResponseWriter, r *http.Request, payload
 	attemptCtx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
-	if kind == "freebuff" {
-		payloadCopy := make(map[string]any, len(payload))
-		for key, value := range payload {
-			payloadCopy[key] = value
-		}
-		payloadCopy["model"] = candidate
-		chatPayload, err := wire.PrepareRequest(external, wire.Chat, payloadCopy, cfg.Providers.Freebuff.BaseURL)
-		if err != nil {
-			return attemptResult{status: http.StatusBadRequest, reason: "request_conversion_error"}
-		}
-		resp, err := h.freebuff.Chat(attemptCtx, route.Client(), candidate, chatPayload)
+	if prepared.kind == "freebuff" {
+		resp, err := h.freebuff.Chat(attemptCtx, route.Client(), candidate, prepared.freebuffPayload)
 		if err != nil {
 			return convertError(err, r)
 		}
-		return h.relayChatResponse(w, r, attemptCtx, external, stream, publicModel, candidate, resp, kind, route, cfg)
+		return h.relayChatResponse(w, r, attemptCtx, external, stream, publicModel, candidate, resp, prepared.kind, route, cfg, onCommit)
 	}
 
-	model, ok := h.keyless.Lookup(candidate)
-	if !ok {
-		return attemptResult{status: http.StatusNotFound, reason: "unknown_model"}
-	}
-	chatPayload, err := wire.PrepareRequest(external, wire.Chat, payload, cfg.Providers.Kilo.BaseURL)
-	if err != nil {
-		return attemptResult{status: http.StatusBadRequest, reason: "request_conversion_error"}
-	}
-	chatPayload["model"] = model.UpstreamID
-	chatPayload["stream"] = stream
-	endpoint, headers, transform, reportKey := h.keyless.Endpoint(model)
-	if endpoint == "" {
-		return attemptResult{status: http.StatusBadGateway, reason: "provider_not_configured"}
-	}
-	if transform != nil {
-		transform(chatPayload)
-	}
-	encoded, err := json.Marshal(chatPayload)
-	if err != nil {
-		return attemptResult{status: http.StatusBadRequest, reason: "encode_error"}
-	}
-	req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint, bytes.NewReader(encoded))
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, prepared.endpoint, bytes.NewReader(prepared.encoded))
 	if err != nil {
 		return attemptResult{status: http.StatusBadGateway, reason: "request_error"}
 	}
-	for key, values := range headers {
+	for key, values := range prepared.headers {
 		for _, value := range values {
 			req.Header.Add(key, value)
 		}
@@ -729,10 +1411,20 @@ func (h *Handler) tryProvisioned(w http.ResponseWriter, r *http.Request, payload
 		result.errDetail = err.Error()
 		return result
 	}
-	if reportKey != nil {
-		reportKey(resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")))
+	var reportBody []byte
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		reportBody, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(reportBody))
 	}
-	return h.relayChatResponse(w, r, attemptCtx, external, stream, publicModel, candidate, resp, kind, route, cfg)
+	if prepared.reportKey != nil {
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		if retryAfter <= 0 {
+			retryAfter = retryAfterFromBody(reportBody)
+		}
+		prepared.reportKey(resp.StatusCode, reportBody, retryAfter)
+	}
+	return h.relayChatResponse(w, r, attemptCtx, external, stream, publicModel, candidate, resp, prepared.kind, route, cfg, onCommit)
 }
 
 func convertError(err error, r *http.Request) attemptResult {
@@ -754,7 +1446,7 @@ func convertError(err error, r *http.Request) attemptResult {
 }
 
 // relayChatResponse handles a 2xx/error response from an OpenAI-Chat upstream.
-func (h *Handler) relayChatResponse(w http.ResponseWriter, r *http.Request, attemptCtx context.Context, external wire.Protocol, stream bool, publicModel, candidate string, resp *http.Response, kind string, route *egress.Route, cfg config.Config) attemptResult {
+func (h *Handler) relayChatResponse(w http.ResponseWriter, r *http.Request, attemptCtx context.Context, external wire.Protocol, stream bool, publicModel, candidate string, resp *http.Response, kind string, route *egress.Route, cfg config.Config, onCommit func()) attemptResult {
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -792,6 +1484,9 @@ func (h *Handler) relayChatResponse(w http.ResponseWriter, r *http.Request, atte
 		headers.Set("X-Resolved-Model", candidate)
 		headers.Set("X-Proxy-LLM-Provider", detailProvider(kind, candidate))
 		headers.Set("X-Proxy-LLM-Egress", route.Kind)
+		if onCommit != nil {
+			onCommit()
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _, _ = wire.TranscodeStream(r.Context(), w, streamReader, wire.Chat, external, publicModel)
 		return attemptResult{success: true, committed: true, status: http.StatusOK}
@@ -828,6 +1523,9 @@ func (h *Handler) relayChatResponse(w http.ResponseWriter, r *http.Request, atte
 	headers.Set("X-Resolved-Model", candidate)
 	headers.Set("X-Proxy-LLM-Provider", detailProvider(kind, candidate))
 	headers.Set("X-Proxy-LLM-Egress", route.Kind)
+	if onCommit != nil {
+		onCommit()
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 	return attemptResult{success: true, status: http.StatusOK}
@@ -1046,6 +1744,7 @@ type streamCaptureWriter struct {
 	isStream      bool
 	committed     bool
 	failedAtStart bool
+	onCommit      func()
 }
 
 func newStreamCaptureWriter(dst http.ResponseWriter, stream bool) *streamCaptureWriter {
@@ -1092,6 +1791,9 @@ func (c *streamCaptureWriter) commit() {
 	}
 	c.dst.WriteHeader(c.status)
 	c.committed = true
+	if c.onCommit != nil {
+		c.onCommit()
+	}
 	if c.buf.Len() > 0 {
 		_, _ = c.dst.Write(c.buf.Bytes())
 		c.buf.Reset()

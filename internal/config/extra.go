@@ -111,6 +111,32 @@ func (p ProvidersConfig) AnyEnabled() bool {
 	return p.Freebuff.Active() || p.Kilo.IsEnabled() || p.LLM7.IsEnabled() || p.OVH.IsEnabled() || p.Pollinations.IsEnabled() || p.FLM.IsEnabled() || p.APIAIFree.IsEnabled() || p.Horde.IsEnabled()
 }
 
+// RelayConfig configures optional user-controlled relay endpoints. A relay
+// receives the normal chat request rewritten to the relay URL with
+// x-relay-target (the upstream origin) and x-relay-path (the path and query)
+// headers. Only origins listed in AllowedTargets may be reached through it;
+// an empty list defaults to the configured provider origins. A relay is a
+// fixed exit, so it complements WARP and free proxies in egress_order instead
+// of replacing them.
+type RelayConfig struct {
+	// Enabled defaults to true when URLs are configured; an explicit false
+	// disables the relay even if URLs remain listed.
+	Enabled        *bool    `json:"enabled,omitempty"`
+	URLs           []string `json:"urls,omitempty"`
+	AllowedTargets []string `json:"allowed_targets,omitempty"`
+}
+
+// IsEnabled reports whether relay use is not explicitly disabled.
+func (r RelayConfig) IsEnabled() bool { return r.Enabled == nil || *r.Enabled }
+
+// ActiveURLs returns the validated relay URLs when the relay is enabled.
+func (r RelayConfig) ActiveURLs() []string {
+	if !r.IsEnabled() || len(r.URLs) == 0 {
+		return nil
+	}
+	return r.URLs
+}
+
 // FreeProxyConfig configures the free proxy list pool. The lists are fetched
 // and health-checked in the background; healthy proxies are used, in the
 // configured egress order, as rotating exits for free-model traffic.
@@ -140,6 +166,20 @@ type ChainConfig struct {
 	MaxFailoverModels    int                 `json:"max_failover_models,omitempty"`
 	ModelCooldownSeconds int                 `json:"model_cooldown_seconds,omitempty"`
 	EgressRetries        int                 `json:"egress_retries,omitempty"`
+	// ProviderBackoff enables an optional circuit breaker per keyless provider
+	// (kilo, llm7, ovh, pollinations, flm, apiaifree, horde, freebuff). After
+	// Threshold consecutive failures, or a failed half-open probe, all models
+	// of that provider are skipped for BaseSeconds, doubling on every trip up to
+	// MaxSeconds. An absent block leaves the breaker disabled.
+	ProviderBackoff *ProviderBackoffConfig `json:"provider_backoff,omitempty"`
+}
+
+// ProviderBackoffConfig tunes the per-provider circuit breaker. Zero fields
+// take the defaults in normalizeChain.
+type ProviderBackoffConfig struct {
+	Threshold   int `json:"threshold,omitempty"`
+	BaseSeconds int `json:"base_seconds,omitempty"`
+	MaxSeconds  int `json:"max_seconds,omitempty"`
 }
 
 // AutoFailoverEnabled reports whether single-model requests fall back to the
@@ -216,6 +256,101 @@ func normalizePrefix(raw, fallback string) string {
 	return raw + "/"
 }
 
+// normalizeRelay validates relay endpoints and the upstream origins they may
+// target. An empty allowlist is derived from the configured provider origins,
+// which keeps the relay usable after a credential-free config is written while
+// still refusing arbitrary third-party targets.
+func normalizeRelay(r *RelayConfig, providers ProvidersConfig) error {
+	urls := make([]string, 0, len(r.URLs))
+	seen := map[string]bool{}
+	for _, raw := range r.URLs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return fmt.Errorf("relay.urls contains an invalid URL %q", RedactURL(raw))
+		}
+		if parsed.User != nil {
+			return errors.New("relay.urls must not contain credentials")
+		}
+		if parsed.Fragment != "" {
+			return errors.New("relay.urls must not contain a fragment")
+		}
+		if !seen[raw] {
+			seen[raw] = true
+			urls = append(urls, raw)
+		}
+	}
+	r.URLs = urls
+	if r.Enabled != nil && *r.Enabled && len(r.URLs) == 0 {
+		return errors.New("relay.urls must list at least one relay URL when relay.enabled is true")
+	}
+	var targets []string
+	if len(r.AllowedTargets) == 0 {
+		targets = providerOrigins(providers)
+	} else {
+		targetSeen := map[string]bool{}
+		for _, raw := range r.AllowedTargets {
+			origin, err := normalizeOrigin(raw)
+			if err != nil {
+				return fmt.Errorf("relay.allowed_targets contains an invalid origin %q: %w", RedactURL(raw), err)
+			}
+			if !targetSeen[origin] {
+				targetSeen[origin] = true
+				targets = append(targets, origin)
+			}
+		}
+	}
+	r.AllowedTargets = targets
+	if (r.Enabled == nil || *r.Enabled) && len(r.URLs) > 0 && len(r.AllowedTargets) == 0 {
+		return errors.New("relay.allowed_targets must list at least one allowed upstream origin")
+	}
+	return nil
+}
+
+func normalizeOrigin(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", errors.New("must be an http or https URL")
+	}
+	if parsed.User != nil {
+		return "", errors.New("must not contain credentials")
+	}
+	if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", errors.New("must be an origin without path, query or fragment")
+	}
+	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host), nil
+}
+
+func providerOrigins(p ProvidersConfig) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(base string) {
+		parsed, err := url.Parse(strings.TrimSpace(base))
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return
+		}
+		origin := strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host)
+		if seen[origin] {
+			return
+		}
+		seen[origin] = true
+		out = append(out, origin)
+	}
+	add(p.Kilo.BaseURL)
+	add(p.LLM7.BaseURL)
+	add(p.OVH.BaseURL)
+	add(p.Pollinations.BaseURL)
+	add(p.FLM.BaseURL)
+	add(p.APIAIFree.BaseURL)
+	add(p.Horde.BaseURL)
+	add(p.Freebuff.BaseURL)
+	return out
+}
+
 func normalizeFreeProxies(f *FreeProxyConfig) error {
 	trimList(&f.Sources)
 	if len(f.Sources) == 0 {
@@ -272,9 +407,9 @@ func normalizeFreeProxies(f *FreeProxyConfig) error {
 	for _, kind := range f.EgressOrder {
 		kind = strings.ToLower(strings.TrimSpace(kind))
 		switch kind {
-		case "warp", "free_proxy", "direct":
+		case "warp", "free_proxy", "relay", "direct":
 		default:
-			return fmt.Errorf("free_proxies.egress_order contains unknown route %q (use warp, free_proxy or direct)", kind)
+			return fmt.Errorf("free_proxies.egress_order contains unknown route %q (use warp, free_proxy, relay or direct)", kind)
 		}
 		if !slices.Contains(order, kind) {
 			order = append(order, kind)
@@ -352,10 +487,30 @@ func normalizeChain(c *ChainConfig) error {
 		return errors.New("chain.model_cooldown_seconds must be between 5 and 3600")
 	}
 	if c.EgressRetries == 0 {
-		c.EgressRetries = 5
+		c.EgressRetries = 2
 	}
 	if c.EgressRetries < 1 || c.EgressRetries > 10 {
 		return errors.New("chain.egress_retries must be between 1 and 10")
+	}
+	if b := c.ProviderBackoff; b != nil {
+		if b.Threshold == 0 {
+			b.Threshold = 6
+		}
+		if b.BaseSeconds == 0 {
+			b.BaseSeconds = 60
+		}
+		if b.MaxSeconds == 0 {
+			b.MaxSeconds = 900
+		}
+		if b.Threshold < 1 {
+			return errors.New("chain.provider_backoff.threshold must be at least 1")
+		}
+		if b.BaseSeconds < 1 {
+			return errors.New("chain.provider_backoff.base_seconds must be at least 1")
+		}
+		if b.MaxSeconds < b.BaseSeconds {
+			return errors.New("chain.provider_backoff.max_seconds must not be smaller than base_seconds")
+		}
 	}
 	return nil
 }

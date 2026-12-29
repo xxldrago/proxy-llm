@@ -30,6 +30,10 @@ type Entry struct {
 	Latency      time.Duration
 	Failures     int
 	CoolingUntil time.Time
+	// BlockedUntil is the free-tier IP abuse block. Unlike CoolingUntil it is
+	// not cleared by a response from the same exit: only another exit can serve
+	// traffic until the block expires.
+	BlockedUntil time.Time
 }
 
 // Pool owns the health-checked free proxy list.
@@ -106,6 +110,17 @@ func (p *Pool) Refresh(ctx context.Context) {
 		healthy = healthy[:p.cfg.MaxProxies]
 	}
 	p.mu.Lock()
+	previous := make(map[string]Entry, len(p.entries))
+	for _, entry := range p.entries {
+		previous[entry.URL] = *entry
+	}
+	for _, entry := range healthy {
+		if old, ok := previous[entry.URL]; ok {
+			entry.Failures = old.Failures
+			entry.CoolingUntil = old.CoolingUntil
+			entry.BlockedUntil = old.BlockedUntil
+		}
+	}
 	if len(healthy) > 0 {
 		p.entries = healthy
 		p.cursor = 0
@@ -430,6 +445,12 @@ func statusOK(line string, requireOK bool) bool {
 // Next returns the next healthy proxy that is not cooling down, or false when
 // the pool has nothing usable.
 func (p *Pool) Next() (string, bool) {
+	return p.NextExcluding(nil)
+}
+
+// NextExcluding returns the next healthy proxy that is not cooling, blocked by
+// the upstream free tier, or already tried during this request.
+func (p *Pool) NextExcluding(excluded map[string]bool) (string, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if len(p.entries) == 0 {
@@ -439,7 +460,7 @@ func (p *Pool) Next() (string, bool) {
 	for offset := 0; offset < len(p.entries); offset++ {
 		index := (p.cursor + offset) % len(p.entries)
 		entry := p.entries[index]
-		if entry.CoolingUntil.After(now) {
+		if excluded[entry.URL] || entry.CoolingUntil.After(now) || entry.BlockedUntil.After(now) {
 			continue
 		}
 		return entry.URL, true
@@ -459,23 +480,63 @@ func (p *Pool) Advance(proxyURL string) {
 	}
 }
 
-// MarkBad cools a proxy down after a failed attempt.
+// maxAnonymousRetryAfterMultiplier bounds an upstream Retry-After on an
+// anonymous egress to the same 8x ceiling as its exponential cooldown.
+const maxAnonymousRetryAfterMultiplier = 8
+
+// MarkBad cools a proxy down after a failed attempt. The cooldown doubles with
+// each consecutive failure, from base up to 8x.
 func (p *Pool) MarkBad(proxyURL string, cooldown time.Duration) {
+	p.MarkFailure(proxyURL, cooldown, 0)
+}
+
+// MarkFailure cools a proxy down after a failed attempt. The cooldown doubles
+// with each consecutive failure, from base up to 8x, and a longer Retry-After
+// extends it up to that same 8x ceiling. A zero base uses a 15 second default.
+func (p *Pool) MarkFailure(proxyURL string, base, retryAfter time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if cooldown <= 0 {
-		cooldown = 5 * time.Minute
+	if base <= 0 {
+		base = 15 * time.Second
 	}
+	now := time.Now()
+	for _, entry := range p.entries {
+		if entry.URL != proxyURL {
+			continue
+		}
+		entry.Failures++
+		delay := base * time.Duration(1<<min(entry.Failures-1, 3))
+		if retryAfter > delay {
+			delay = min(retryAfter, base*maxAnonymousRetryAfterMultiplier)
+		}
+		if until := now.Add(delay); until.After(entry.CoolingUntil) {
+			entry.CoolingUntil = until
+		}
+		return
+	}
+}
+
+// MarkBlocked keeps a proxy out of rotation after the free tier flagged its IP
+// as abusive. The block is never cleared by MarkGood.
+func (p *Pool) MarkBlocked(proxyURL string, duration time.Duration) {
+	if duration <= 0 {
+		duration = 15 * time.Minute
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	until := time.Now().Add(duration)
 	for _, entry := range p.entries {
 		if entry.URL == proxyURL {
-			entry.Failures++
-			entry.CoolingUntil = time.Now().Add(cooldown)
+			if until.After(entry.BlockedUntil) {
+				entry.BlockedUntil = until
+			}
 			return
 		}
 	}
 }
 
-// MarkGood clears a proxy's failure counter.
+// MarkGood clears a proxy's failure counter and cooling down, but keeps an
+// active free-tier IP abuse block intact.
 func (p *Pool) MarkGood(proxyURL string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -494,7 +555,7 @@ func (p *Pool) Stats() (total, healthy int, lastRefresh time.Time, lastError str
 	defer p.mu.RUnlock()
 	now := time.Now()
 	for _, entry := range p.entries {
-		if !entry.CoolingUntil.After(now) {
+		if !entry.CoolingUntil.After(now) && !entry.BlockedUntil.After(now) {
 			healthy++
 		}
 	}
@@ -508,7 +569,7 @@ func (p *Pool) RandomHealthy() (string, error) {
 	now := time.Now()
 	var candidates []string
 	for _, entry := range p.entries {
-		if !entry.CoolingUntil.After(now) {
+		if !entry.CoolingUntil.After(now) && !entry.BlockedUntil.After(now) {
 			candidates = append(candidates, entry.URL)
 		}
 	}

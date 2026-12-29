@@ -46,6 +46,11 @@ const scaleDownDelay = 60 * time.Second
 // tell a retiring pool apart from a temporary capacity wait.
 var ErrClosed = errors.New("WARP pool is closed")
 
+// ErrNoUntriedExit reports that every active WARP exit sits on an egress scope
+// the current request already tried (or none is active yet). Retrying the same
+// /64 would repeat the same quota scope instead of rotating.
+var ErrNoUntriedExit = errors.New("no untried WARP exit is available")
+
 type logger interface {
 	Debugf(string, ...interface{})
 	Infof(string, ...interface{})
@@ -290,16 +295,33 @@ func (p *Pool) desiredLocked() int {
 }
 
 func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
+	return p.AcquireExcluding(ctx, nil)
+}
+
+// AcquireExcluding acquires an active lease whose public egress block is not in
+// excluded. Every WARP exit on the same /64 (or IPv4 /32) shares one upstream
+// quota scope, so the keyless chain uses this to rotate exits within one
+// request instead of repeating an exit that already answered 429/403 or 5xx.
+// When active exits exist but all of them are excluded it returns
+// ErrNoUntriedExit immediately instead of waiting for a replacement.
+func (p *Pool) AcquireExcluding(ctx context.Context, excluded map[string]bool) (*Lease, error) {
 	for {
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
 			return nil, ErrClosed
 		}
+		untried := false
 		for attempts := 0; attempts < len(p.active); attempts++ {
 			index := p.next % len(p.active)
 			p.next = (p.next + 1) % len(p.active)
 			active := p.active[index]
+			if len(excluded) > 0 {
+				if key := active.egressKey(); key != "" && excluded[key] {
+					continue
+				}
+			}
+			untried = true
 			if active.addRef() {
 				p.inflight++
 				p.mu.Unlock()
@@ -307,6 +329,10 @@ func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 				p.startRefill()
 				return &Lease{pool: p, exit: active}, nil
 			}
+		}
+		if len(p.active) > 0 && !untried {
+			p.mu.Unlock()
+			return nil, ErrNoUntriedExit
 		}
 		p.waiting++
 		changed := p.changed
