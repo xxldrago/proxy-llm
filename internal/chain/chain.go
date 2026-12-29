@@ -327,9 +327,16 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, extern
 				break
 			}
 		}
-		h.park(candidate, result.cooldown(cfg), result.reason)
+		cooldown := result.cooldown(cfg)
+		if result.status == http.StatusNotFound {
+			// A missing model will not appear in a cooldown window; skip it for
+			// this request only and leave it available for the next one.
+			cooldown = 0
+		} else {
+			h.park(candidate, cooldown, result.reason)
+		}
 		h.log.Info("model attempt failed; switching to next model",
-			"component", "chain", "model", candidate, "provider", kind, "status", result.status, "reason", result.reason, "cooldown", result.cooldown(cfg).Round(time.Second))
+			"component", "chain", "model", candidate, "provider", kind, "status", result.status, "reason", result.reason, "cooldown", cooldown.Round(time.Second))
 	}
 	if r.Context().Err() != nil {
 		return
@@ -514,13 +521,36 @@ type attemptResult struct {
 	bodySnippet    []byte
 }
 
+const (
+	quotaCooldownFloor   = 5 * time.Minute
+	cooldownCeiling      = 15 * time.Minute
+	transientCooldownMin = 30 * time.Second
+	transientCooldownMax = 60 * time.Second
+)
+
+// cooldown returns how long a failed model stays parked. A quota or
+// rate-limit failure parks the model for at least five minutes, longer when
+// the upstream sends a Retry-After hint. Other failures use the configured
+// model_cooldown_seconds clamped to 30-60 seconds. Retry-After wins over the
+// base value and the result is capped at 15 minutes.
 func (r attemptResult) cooldown(cfg config.Config) time.Duration {
-	base := time.Duration(cfg.Chain.ModelCooldownSeconds) * time.Second
+	var base time.Duration
+	if r.reason == "quota_or_rate_limit" {
+		base = quotaCooldownFloor
+	} else {
+		base = time.Duration(cfg.Chain.ModelCooldownSeconds) * time.Second
+		if base < transientCooldownMin {
+			base = transientCooldownMin
+		}
+		if base > transientCooldownMax {
+			base = transientCooldownMax
+		}
+	}
 	if r.retryAfter > base {
 		base = r.retryAfter
 	}
-	if base > 15*time.Minute {
-		base = 15 * time.Minute
+	if base > cooldownCeiling {
+		base = cooldownCeiling
 	}
 	return base
 }

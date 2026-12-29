@@ -10,7 +10,7 @@
   "warp": {
     "enabled": true,
     "proxy_fallback": true,
-    "pool_size": 2,
+    "pool_size": 4,
     "stack": "ipv6",
     "source_ipv6": ""
   },
