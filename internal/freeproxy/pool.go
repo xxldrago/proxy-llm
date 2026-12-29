@@ -93,9 +93,9 @@ func (p *Pool) Refresh(ctx context.Context) {
 		p.log.Warn("free proxy refresh fetched no candidates", "component", "freeproxy")
 		return
 	}
-	limit := p.cfg.MaxProxies * 6
-	if limit < 600 {
-		limit = 600
+	limit := p.cfg.MaxProxies * 10
+	if limit < 1000 {
+		limit = 1000
 	}
 	if len(candidates) > limit {
 		candidates = candidates[:limit]

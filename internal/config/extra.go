@@ -17,6 +17,14 @@ var DefaultProxySources = []string{
 	"https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/all/data.txt",
 	"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
 	"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
+	"https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+	"https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
+	"https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
+	"https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt",
+	"https://raw.githubusercontent.com/mmpx12/proxy-list/master/http.txt",
+	"https://raw.githubusercontent.com/mmpx12/proxy-list/master/socks5.txt",
+	"https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt",
+	"https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt",
 }
 
 // DefaultChainOrder is the default strength-ordered failover chain for the
@@ -43,10 +51,10 @@ var DefaultChainOrder = []string{
 // ProvidersConfig enables the extra keyless and account-based upstreams that
 // the chain router serves next to the built-in OpenCode Zen/Go gateway.
 type ProvidersConfig struct {
-	Freebuff FreebuffConfig         `json:"freebuff"`
-	Kilo     KeylessProviderConfig  `json:"kilo"`
-	LLM7     KeylessProviderConfig  `json:"llm7"`
-	OVH      KeylessProviderConfig  `json:"ovh"`
+	Freebuff FreebuffConfig        `json:"freebuff"`
+	Kilo     KeylessProviderConfig `json:"kilo"`
+	LLM7     KeylessProviderConfig `json:"llm7"`
+	OVH      KeylessProviderConfig `json:"ovh"`
 }
 
 // KeylessProviderConfig configures one anonymous OpenAI-compatible upstream
@@ -203,13 +211,13 @@ func normalizeFreeProxies(f *FreeProxyConfig) error {
 		return errors.New("free_proxies.refresh_minutes must be between 1 and 1440")
 	}
 	if f.MaxProxies == 0 {
-		f.MaxProxies = 150
+		f.MaxProxies = 300
 	}
 	if f.MaxProxies < 1 || f.MaxProxies > 5000 {
 		return errors.New("free_proxies.max_proxies must be between 1 and 5000")
 	}
 	if f.HealthConcurrency == 0 {
-		f.HealthConcurrency = 40
+		f.HealthConcurrency = 100
 	}
 	if f.HealthConcurrency < 1 || f.HealthConcurrency > 500 {
 		return errors.New("free_proxies.health_concurrency must be between 1 and 500")
