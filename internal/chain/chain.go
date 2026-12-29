@@ -294,7 +294,7 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, extern
 			totalAttempts = 15
 		}
 		for attempt := 0; attempt < totalAttempts; attempt++ {
-			route, err := h.egress.Acquire(cfg.FreeProxies.EgressOrder, skip)
+			route, err := h.egress.Acquire(cfg.FreeProxies.EgressOrder, skip, attempt)
 			if err != nil {
 				break
 			}

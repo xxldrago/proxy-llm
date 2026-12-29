@@ -30,11 +30,19 @@
       "https://raw.githubusercontent.com/mmpx12/proxy-list/master/http.txt",
       "https://raw.githubusercontent.com/mmpx12/proxy-list/master/socks5.txt",
       "https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt",
-      "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt"
+      "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt",
+      "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt",
+      "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/https.txt",
+      "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/socks5.txt",
+      "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/http.txt",
+      "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/socks5.txt",
+      "https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/master/http.txt",
+      "https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/master/https.txt",
+      "https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/master/socks5.txt"
     ],
     "refresh_minutes": 15,
-    "max_proxies": 500,
-    "health_concurrency": 100,
+    "max_proxies": 2000,
+    "health_concurrency": 300,
     "health_timeout_seconds": 8,
     "health_url": "https://www.cloudflare.com/cdn-cgi/trace",
     "egress_order": ["warp", "free_proxy", "direct"]

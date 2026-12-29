@@ -25,6 +25,14 @@ var DefaultProxySources = []string{
 	"https://raw.githubusercontent.com/mmpx12/proxy-list/master/socks5.txt",
 	"https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt",
 	"https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt",
+	"https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt",
+	"https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/https.txt",
+	"https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/socks5.txt",
+	"https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/http.txt",
+	"https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/socks5.txt",
+	"https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/master/http.txt",
+	"https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/master/https.txt",
+	"https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/master/socks5.txt",
 }
 
 // DefaultChainOrder is the default strength-ordered failover chain for the
@@ -36,6 +44,9 @@ var DefaultChainOrder = []string{
 	"freebuff/z-ai/glm-5.1",
 	"kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
 	"kilo/prime-intellect/intellect-4:free",
+	"flm/auto",
+	"apiaifree/free-ai",
+	"pollinations/openai-fast",
 	"ovh/DeepSeek-V4.1-Flash-1017",
 	"ovh/Qwen3.5-397B-A17B",
 	"deepseek-v4.1-flash-free",
@@ -46,6 +57,7 @@ var DefaultChainOrder = []string{
 	"ovh/gpt-oss-120b",
 	"kilo/nvidia/nemotron-3.5-lightning:free",
 	"llm7/gpt-oss:20b",
+	"horde/Qwen/Qwen4-35B-A3B",
 }
 
 // ProvidersConfig enables the extra keyless and account-based upstreams that

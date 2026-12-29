@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"opencode2api/internal/freeproxy"
@@ -25,7 +24,6 @@ var ErrNoEgress = errors.New("no egress route is available")
 type Manager struct {
 	warp    func() *warp.Pool
 	proxies *freeproxy.Pool
-	cursor  atomic.Int64
 }
 
 // New creates an egress manager. warp may be nil when WARP is disabled.
@@ -38,13 +36,13 @@ func New(warpPool func() *warp.Pool, proxies *freeproxy.Pool) *Manager {
 
 // Route is one acquired outbound route bound to an HTTP client.
 type Route struct {
-	Kind     string
-	Name     string
-	client   *http.Client
-	report   func(status int, body []byte, retryAfter time.Duration, transportErr bool)
-	release  func()
-	once     sync.Once
-	leased   bool
+	Kind    string
+	Name    string
+	client  *http.Client
+	report  func(status int, body []byte, retryAfter time.Duration, transportErr bool)
+	release func()
+	once    sync.Once
+	leased  bool
 }
 
 // Client returns the route's HTTP client.
@@ -71,15 +69,19 @@ func (r *Route) Report(status int, body []byte, retryAfter time.Duration, transp
 	r.report(status, body, retryAfter, transportErr)
 }
 
-// Acquire returns the first available route in order, starting at the last
-// used kind so an unavailable route does not pin traffic. Kinds in skip are
-// not tried, which lets a caller rotate to another egress type after a
-// transport failure. The caller must Close the route.
-func (m *Manager) Acquire(order []string, skip map[string]bool) (*Route, error) {
+// Acquire returns the first available route in order, starting at start.
+// Callers pass the attempt number so every request begins with the first
+// kind (WARP) and retries then move through the list (proxy, direct). Kinds
+// in skip are not tried, which lets a caller move on after a transport
+// failure. The caller must Close the route.
+func (m *Manager) Acquire(order []string, skip map[string]bool, start int) (*Route, error) {
 	if len(order) == 0 {
 		order = []string{"direct"}
 	}
-	start := int(m.cursor.Load())
+	if start < 0 {
+		start = 0
+	}
+	start %= len(order)
 	for offset := 0; offset < len(order); offset++ {
 		index := (start + offset) % len(order)
 		kind := order[index]
@@ -88,7 +90,6 @@ func (m *Manager) Acquire(order []string, skip map[string]bool) (*Route, error) 
 		}
 		route, err := m.acquire(kind)
 		if err == nil {
-			m.cursor.Store(int64(index))
 			return route, nil
 		}
 	}
