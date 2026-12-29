@@ -1,5 +1,7 @@
 // Package keyless serves the anonymous OpenAI-compatible free upstreams taken
-// from bansos-router: KiloCode gateway, LLM7 and OVHcloud AI Endpoints.
+// from bansos-router: KiloCode gateway, LLM7, OVHcloud AI Endpoints and the
+// Pollinations text gateway. Optional API keys rotate per provider and fall
+// back to the anonymous quota when every key is cooling down.
 package keyless
 
 import (
@@ -31,13 +33,15 @@ type Model struct {
 }
 
 type catalogApiModel struct {
-	ID                   string          `json:"id"`
-	Name                 string          `json:"name"`
-	ContextLength        int             `json:"context_length"`
-	ContextWindow        *struct{ Tokens int `json:"tokens"` } `json:"context_window"`
-	MaxCompletionTokens  int             `json:"max_completion_tokens"`
-	SupportedParameters  []string        `json:"supported_parameters"`
-	Architecture         struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	ContextLength int    `json:"context_length"`
+	ContextWindow *struct {
+		Tokens int `json:"tokens"`
+	} `json:"context_window"`
+	MaxCompletionTokens int      `json:"max_completion_tokens"`
+	SupportedParameters []string `json:"supported_parameters"`
+	Architecture        struct {
 		InputModalities  []string `json:"input_modalities"`
 		OutputModalities []string `json:"output_modalities"`
 	} `json:"architecture"`
@@ -59,6 +63,9 @@ type catalogApiModel struct {
 		Tools *bool `json:"tools"`
 	} `json:"capabilities"`
 	ToolsCalling *bool `json:"tools_calling"`
+	XHorde       *struct {
+		Workers int `json:"workers"`
+	} `json:"x_horde"`
 }
 
 type envelope struct {
@@ -73,6 +80,8 @@ type Registry struct {
 	mu     sync.RWMutex
 	models []Model
 	byID   map[string]Model
+
+	keys map[string]*keyPool
 }
 
 // New creates a registry seeded with the pinned OVH and LLM7 fallbacks.
@@ -80,9 +89,124 @@ func New(cfg config.ProvidersConfig, log *slog.Logger) *Registry {
 	if log == nil {
 		log = slog.Default()
 	}
-	r := &Registry{cfg: cfg, log: log, byID: map[string]Model{}}
+	r := &Registry{cfg: cfg, log: log, byID: map[string]Model{}, keys: map[string]*keyPool{}}
+	for provider, keys := range map[string][]string{
+		"kilo":         cfg.Kilo.APIKeys,
+		"llm7":         cfg.LLM7.APIKeys,
+		"ovh":          cfg.OVH.APIKeys,
+		"pollinations": cfg.Pollinations.APIKeys,
+		"flm":          cfg.FLM.APIKeys,
+		"apiaifree":    cfg.APIAIFree.APIKeys,
+		"horde":        cfg.Horde.APIKeys,
+	} {
+		if pool := newKeyPool(keys); pool != nil {
+			r.keys[provider] = pool
+		}
+	}
 	r.seed()
 	return r
+}
+
+// keyPool rotates optional API keys for one provider and cools a key after
+// the upstream rejects or rate limits it.
+type keyPool struct {
+	log *slog.Logger
+
+	mu      sync.Mutex
+	keys    []string
+	cooling map[string]time.Time
+	lastErr map[string]string
+	cursor  int
+}
+
+func newKeyPool(keys []string) *keyPool {
+	cleaned := make([]string, 0, len(keys))
+	for _, key := range keys {
+		key = strings.TrimSpace(key)
+		if key != "" {
+			cleaned = append(cleaned, key)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	return &keyPool{keys: cleaned, cooling: map[string]time.Time{}, lastErr: map[string]string{}}
+}
+
+// pick returns the next key that is not cooling down. When every key is
+// cooling, ok is false so the caller falls back to the provider's anonymous
+// quota instead of sending a request that is known to be rate limited.
+func (p *keyPool) pick() (string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	n := len(p.keys)
+	for offset := 0; offset < n; offset++ {
+		index := (p.cursor + offset) % n
+		if until := p.cooling[p.keys[index]]; until.After(now) {
+			continue
+		}
+		p.cursor = (index + 1) % n
+		return p.keys[index], true
+	}
+	return "", false
+}
+
+// report cools a key after a rate limit or auth rejection and clears the
+// cooldown after a successful call. A Retry-After hint from the upstream
+// replaces the default rate-limit cooldown (clamped to 1-15 minutes).
+func (p *keyPool) report(log *slog.Logger, key string, status int, retryAfter time.Duration) {
+	duration := time.Duration(0)
+	reason := ""
+	switch {
+	case status == http.StatusTooManyRequests:
+		duration = 10 * time.Minute
+		if retryAfter > 0 {
+			duration = retryAfter
+			if duration < time.Minute {
+				duration = time.Minute
+			}
+			if duration > 15*time.Minute {
+				duration = 15 * time.Minute
+			}
+		}
+		reason = "rate limited"
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		duration = 30 * time.Minute
+		reason = "key rejected"
+	case status >= 200 && status < 300:
+		p.mu.Lock()
+		delete(p.cooling, key)
+		delete(p.lastErr, key)
+		p.mu.Unlock()
+		return
+	default:
+		return
+	}
+	p.mu.Lock()
+	p.cooling[key] = time.Now().Add(duration)
+	p.lastErr[key] = reason
+	p.mu.Unlock()
+	if log != nil {
+		log.Warn("keyless upstream key cooled down", "component", "keyless", "key", config.KeyDisplayID(key), "status", status, "reason", reason, "cooldown", duration.Round(time.Second))
+	}
+}
+
+// KeyStats reports how many keys a provider has and how many are usable now.
+func (r *Registry) KeyStats(provider string) (total, ready int) {
+	pool := r.keys[provider]
+	if pool == nil {
+		return 0, 0
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	now := time.Now()
+	for _, key := range pool.keys {
+		if !pool.cooling[key].After(now) {
+			ready++
+		}
+	}
+	return len(pool.keys), ready
 }
 
 // Start refreshes the catalogs in the background and then every 30 minutes.
@@ -121,7 +245,7 @@ func (r *Registry) Lookup(id string) (Model, bool) {
 
 // HasPrefix reports whether id belongs to a configured keyless provider.
 func (r *Registry) HasPrefix(id string) bool {
-	for _, prefix := range []string{r.cfg.Kilo.Prefix, r.cfg.LLM7.Prefix, r.cfg.OVH.Prefix} {
+	for _, prefix := range []string{r.cfg.Kilo.Prefix, r.cfg.LLM7.Prefix, r.cfg.OVH.Prefix, r.cfg.Pollinations.Prefix, r.cfg.FLM.Prefix, r.cfg.APIAIFree.Prefix, r.cfg.Horde.Prefix} {
 		if strings.HasPrefix(id, prefix) {
 			return true
 		}
@@ -129,26 +253,57 @@ func (r *Registry) HasPrefix(id string) bool {
 	return false
 }
 
-// Endpoint returns the chat completions URL, extra headers and a body
-// sanitizer for a model.
-func (r *Registry) Endpoint(model Model) (string, http.Header, func(map[string]any)) {
+// Endpoint returns the chat completions URL, extra headers, a body sanitizer
+// and a report callback that cools the used API key when the upstream rejects
+// or rate limits it. The callback may be nil. Without a usable key the request
+// carries no Authorization header and uses the anonymous quota.
+func (r *Registry) Endpoint(model Model) (string, http.Header, func(map[string]any), func(int, time.Duration)) {
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	headers.Set("Accept", "application/json, text/event-stream")
 	headers.Set("User-Agent", "proxy-llm/1.0")
+	var endpoint string
+	var transform func(map[string]any)
 	switch model.Provider {
 	case "kilo":
-		return r.cfg.Kilo.BaseURL + "/chat/completions", headers, func(body map[string]any) {
+		endpoint = r.cfg.Kilo.BaseURL + "/chat/completions"
+		transform = func(body map[string]any) {
 			// Kilo's free models reject reasoning_effort.
 			delete(body, "reasoning_effort")
 		}
 	case "llm7":
 		headers.Set("Authorization", "Bearer unused")
-		return r.cfg.LLM7.BaseURL + "/chat/completions", headers, nil
+		endpoint = r.cfg.LLM7.BaseURL + "/chat/completions"
 	case "ovh":
-		return r.cfg.OVH.BaseURL + "/chat/completions", headers, nil
+		endpoint = r.cfg.OVH.BaseURL + "/chat/completions"
+	case "pollinations":
+		endpoint = r.cfg.Pollinations.BaseURL + "/openai"
+	case "flm":
+		endpoint = r.cfg.FLM.BaseURL + "/chat/completions"
+	case "apiaifree":
+		endpoint = r.cfg.APIAIFree.BaseURL + "/chat/completions"
+	case "horde":
+		endpoint = r.cfg.Horde.BaseURL + "/chat/completions"
+		headers.Set("Authorization", "Bearer 0000000000")
+	default:
+		return "", headers, nil, nil
 	}
-	return "", headers, nil
+	pool := r.keys[model.Provider]
+	if pool == nil {
+		return endpoint, headers, transform, nil
+	}
+	key, ok := pool.pick()
+	if !ok {
+		if model.Provider != "horde" {
+			// No usable key: fall back to the provider's anonymous quota.
+			headers.Del("Authorization")
+		}
+		return endpoint, headers, transform, nil
+	}
+	headers.Set("Authorization", "Bearer "+key)
+	return endpoint, headers, transform, func(status int, retryAfter time.Duration) {
+		pool.report(r.log, key, status, retryAfter)
+	}
 }
 
 // Refresh reloads every enabled provider catalog in parallel. A failed fetch
@@ -161,7 +316,7 @@ func (r *Registry) Refresh(ctx context.Context) {
 		provider string
 		models   []Model
 	}
-	results := make(chan result, 3)
+	results := make(chan result, 7)
 	var wg sync.WaitGroup
 	if r.cfg.Kilo.IsEnabled() {
 		wg.Add(1)
@@ -197,6 +352,54 @@ func (r *Registry) Refresh(ctx context.Context) {
 				return
 			}
 			results <- result{"ovh", models}
+		}()
+	}
+	if r.cfg.Pollinations.IsEnabled() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			models, err := r.fetchPollinations(ctx, client)
+			if err != nil {
+				r.log.Warn("pollinations catalog failed", "component", "keyless", "error", err)
+				return
+			}
+			results <- result{"pollinations", models}
+		}()
+	}
+	if r.cfg.FLM.IsEnabled() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			models, err := r.fetchOpenAICompat(ctx, client, "flm", r.cfg.FLM.BaseURL, r.cfg.FLM.Prefix, "FLM", nil, 8192)
+			if err != nil {
+				r.log.Warn("flm catalog failed", "component", "keyless", "error", err)
+				return
+			}
+			results <- result{"flm", models}
+		}()
+	}
+	if r.cfg.APIAIFree.IsEnabled() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			models, err := r.fetchOpenAICompat(ctx, client, "apiaifree", r.cfg.APIAIFree.BaseURL, r.cfg.APIAIFree.Prefix, "APIsFreeLLM", nil, 16000)
+			if err != nil {
+				r.log.Warn("apiaifree catalog failed", "component", "keyless", "error", err)
+				return
+			}
+			results <- result{"apiaifree", models}
+		}()
+	}
+	if r.cfg.Horde.IsEnabled() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			models, err := r.fetchHorde(ctx, client)
+			if err != nil {
+				r.log.Warn("horde catalog failed", "component", "keyless", "error", err)
+				return
+			}
+			results <- result{"horde", models}
 		}()
 	}
 	wg.Wait()
@@ -517,6 +720,154 @@ func (r *Registry) fetchOVH(ctx context.Context, client *http.Client) ([]Model, 
 	}
 	if len(models) == 0 {
 		return nil, fmt.Errorf("no verified ovh models")
+	}
+	return models, nil
+}
+
+type pollinationsModel struct {
+	Name             string   `json:"name"`
+	Description      string   `json:"description"`
+	Reasoning        bool     `json:"reasoning"`
+	Tier             string   `json:"tier"`
+	InputModalities  []string `json:"input_modalities"`
+	OutputModalities []string `json:"output_modalities"`
+	Tools            bool     `json:"tools"`
+}
+
+// fetchPollinations loads the anonymous-tier text models from the Pollinations
+// catalog. The endpoint returns a bare JSON array, not an OpenAI envelope.
+func (r *Registry) fetchPollinations(ctx context.Context, client *http.Client) ([]Model, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.cfg.Pollinations.BaseURL+"/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "proxy-llm/1.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	var catalog []pollinationsModel
+	if err := json.Unmarshal(body, &catalog); err != nil {
+		return nil, err
+	}
+	var models []Model
+	for _, m := range catalog {
+		if m.Name == "" || m.Tier != "anonymous" {
+			continue
+		}
+		if len(m.OutputModalities) > 0 && (len(m.OutputModalities) != 1 || m.OutputModalities[0] != "text") {
+			continue
+		}
+		name := m.Description
+		if name == "" {
+			name = m.Name
+		}
+		models = append(models, Model{
+			ID: r.cfg.Pollinations.Prefix + m.Name, Provider: "pollinations", UpstreamID: m.Name, Name: name + " (Pollinations)",
+			ContextWindow: 128000, MaxTokens: 8192, Reasoning: m.Reasoning, Tools: m.Tools,
+			Vision: contains(m.InputModalities, "image"),
+		})
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("no anonymous pollinations models")
+	}
+	return models, nil
+}
+
+// fetchOpenAICompat loads an anonymous OpenAI-compatible catalog that returns
+// a standard /models envelope (FLM, APIsFreeLLM).
+func (r *Registry) fetchOpenAICompat(ctx context.Context, client *http.Client, provider, base, prefix, label string, headers map[string]string, defaultMaxTokens int) ([]Model, error) {
+	parsed, err := r.fetchJSON(ctx, client, base+"/models", headers)
+	if err != nil {
+		return nil, err
+	}
+	var models []Model
+	for _, m := range parsed.Data {
+		if m.ID == "" || !kiloChat(m) {
+			continue
+		}
+		contextWindow := m.ContextLength
+		if contextWindow == 0 {
+			contextWindow = m.TopProvider.ContextLength
+		}
+		if contextWindow == 0 {
+			contextWindow = 32768
+		}
+		maxTokens := m.TopProvider.MaxCompletionTokens
+		if maxTokens == 0 {
+			maxTokens = defaultMaxTokens
+		}
+		tools := len(m.SupportedParameters) == 0 || contains(m.SupportedParameters, "tools")
+		vision := contains(m.Architecture.InputModalities, "image")
+		name := m.Name
+		if name == "" {
+			name = m.ID
+		}
+		models = append(models, Model{
+			ID: prefix + m.ID, Provider: provider, UpstreamID: m.ID, Name: name + " (" + label + ")",
+			ContextWindow: contextWindow, MaxTokens: maxTokens, Reasoning: contains(m.SupportedParameters, "reasoning"), Tools: tools, Vision: vision,
+		})
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("no %s models", provider)
+	}
+	return models, nil
+}
+
+// fetchHorde loads the AI-Horde OpenAI-compatible catalog, keeping only the
+// models that have at least one online volunteer worker. The anonymous key
+// 0000000000 is sent unless an API key is configured.
+func (r *Registry) fetchHorde(ctx context.Context, client *http.Client) ([]Model, error) {
+	headers := map[string]string{}
+	if pool := r.keys["horde"]; pool != nil {
+		if key, ok := pool.pick(); ok {
+			headers["Authorization"] = "Bearer " + key
+		}
+	}
+	if headers["Authorization"] == "" {
+		headers["Authorization"] = "Bearer 0000000000"
+	}
+	parsed, err := r.fetchJSON(ctx, client, r.cfg.Horde.BaseURL+"/models", headers)
+	if err != nil {
+		return nil, err
+	}
+	var models []Model
+	for _, m := range parsed.Data {
+		if m.ID == "" || m.XHorde == nil || m.XHorde.Workers <= 0 || !kiloChat(m) {
+			continue
+		}
+		contextWindow := m.ContextLength
+		if contextWindow == 0 {
+			contextWindow = m.TopProvider.ContextLength
+		}
+		if contextWindow == 0 {
+			contextWindow = 8192
+		}
+		maxTokens := m.TopProvider.MaxCompletionTokens
+		if maxTokens == 0 || maxTokens > 4096 {
+			maxTokens = 4096
+		}
+		tools := len(m.SupportedParameters) == 0 || contains(m.SupportedParameters, "tools")
+		name := m.Name
+		if name == "" {
+			name = m.ID
+		}
+		models = append(models, Model{
+			ID: r.cfg.Horde.Prefix + m.ID, Provider: "horde", UpstreamID: m.ID, Name: name + " (AI-Horde)",
+			ContextWindow: contextWindow, MaxTokens: maxTokens, Reasoning: contains(m.SupportedParameters, "reasoning_effort"), Tools: tools,
+			Vision: contains(m.Architecture.InputModalities, "image"),
+		})
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("no online horde models")
 	}
 	return models, nil
 }

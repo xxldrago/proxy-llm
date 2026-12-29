@@ -430,7 +430,7 @@ func (h *Handler) resolveKind(candidate string) (string, bool) {
 	}
 	// Prefixed ids that are unknown right now (catalog still loading) are
 	// skipped, so they do not accidentally reach the OpenCode gateway.
-	for _, prefix := range []string{"freebuff/", "kilo/", "llm7/", "ovh/"} {
+	for _, prefix := range []string{"freebuff/", "kilo/", "llm7/", "ovh/", "pollinations/", "flm/", "apiaifree/", "horde/"} {
 		if strings.HasPrefix(candidate, prefix) {
 			return "", false
 		}
@@ -701,7 +701,7 @@ func (h *Handler) tryProvisioned(w http.ResponseWriter, r *http.Request, payload
 	}
 	chatPayload["model"] = model.UpstreamID
 	chatPayload["stream"] = stream
-	endpoint, headers, transform := h.keyless.Endpoint(model)
+	endpoint, headers, transform, reportKey := h.keyless.Endpoint(model)
 	if endpoint == "" {
 		return attemptResult{status: http.StatusBadGateway, reason: "provider_not_configured"}
 	}
@@ -728,6 +728,9 @@ func (h *Handler) tryProvisioned(w http.ResponseWriter, r *http.Request, payload
 		result.retryable = true
 		result.errDetail = err.Error()
 		return result
+	}
+	if reportKey != nil {
+		reportKey(resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")))
 	}
 	return h.relayChatResponse(w, r, attemptCtx, external, stream, publicModel, candidate, resp, kind, route, cfg)
 }
@@ -839,6 +842,14 @@ func detailProvider(kind, candidate string) string {
 			return "llm7"
 		case strings.HasPrefix(candidate, "ovh/"):
 			return "ovh"
+		case strings.HasPrefix(candidate, "pollinations/"):
+			return "pollinations"
+		case strings.HasPrefix(candidate, "flm/"):
+			return "flm"
+		case strings.HasPrefix(candidate, "apiaifree/"):
+			return "apiaifree"
+		case strings.HasPrefix(candidate, "horde/"):
+			return "horde"
 		}
 	}
 	return kind

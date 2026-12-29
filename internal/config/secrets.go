@@ -69,6 +69,13 @@ func (r *Redactor) Replace(cfg Config) {
 	values = append(values, cfg.ZenKeys...)
 	values = append(values, cfg.GoKeys...)
 	values = append(values, cfg.Providers.Freebuff.AuthTokens...)
+	values = append(values, cfg.Providers.Kilo.APIKeys...)
+	values = append(values, cfg.Providers.LLM7.APIKeys...)
+	values = append(values, cfg.Providers.OVH.APIKeys...)
+	values = append(values, cfg.Providers.Pollinations.APIKeys...)
+	values = append(values, cfg.Providers.FLM.APIKeys...)
+	values = append(values, cfg.Providers.APIAIFree.APIKeys...)
+	values = append(values, cfg.Providers.Horde.APIKeys...)
 	for _, connection := range []*oauth.Connection{cfg.GoOAuth, cfg.ZenOAuth} {
 		if connection == nil {
 			continue

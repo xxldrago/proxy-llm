@@ -7,12 +7,12 @@
 This repository merges three projects into one Go gateway under GPL-3.0-or-later (see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)):
 
 - **opencode2api** (base): OpenAI/Responses/Anthropic gateway, protocol conversion, Zen/Go model catalog, rotation, WARP userspace pool, WebUI, telemetry.
-- **bansos-router**: keyless free upstreams ported to Go in `internal/keyless` (KiloCode gateway, LLM7, OVHcloud AI Endpoints) with capability filters, free-model catalogs and model parking after quota/rate-limit answers.
+- **bansos-router**: keyless free upstreams ported to Go in `internal/keyless` (KiloCode gateway, LLM7, OVHcloud AI Endpoints, Pollinations, FLM, APIsFreeLLM, AI-Horde) with capability filters, free-model catalogs and model parking after quota/rate-limit answers.
 - **Freebuff2API** (MIT): Freebuff upstream ported to Go in `internal/freebuff` (auth token rotation, managed agent runs, free session, model registry, stealth metadata).
 
 On top of the OpenCode gateway, `internal/chain` adds:
 
-- **Automatic model failover.** When a model hits its limit (HTTP 429/402/403/401, 5xx, quota text or a waiting room), it is parked for a cooldown (Retry-After respected, capped at 15 minutes) and the request moves to the next model in the strength-ordered chain. With `chain.auto_failover` (default `true`), a request for a single model falls back along the `auto` chain too. `GET /v1/models` publishes the chain aliases (`auto`, `strong`) and all provider-prefixed models: `freebuff/<model>`, `kilo/<model>`, `llm7/<model>`, `ovh/<model>`.
+- **Automatic model failover.** When a model hits its limit (HTTP 429/402/403/401, 5xx, quota text or a waiting room), it is parked for a cooldown (Retry-After respected, capped at 15 minutes) and the request moves to the next model in the strength-ordered chain. With `chain.auto_failover` (default `true`), a request for a single model falls back along the `auto` chain too. `GET /v1/models` publishes the chain aliases (`auto`, `strong`) and all provider-prefixed models: `freebuff/<model>`, `kilo/<model>`, `llm7/<model>`, `ovh/<model>`, `pollinations/<model>`, `flm/<model>`, `apiaifree/<model>`, `horde/<model>`.
 - **Rotating egress.** Each attempt picks a route in `free_proxies.egress_order` (default `warp`, `free_proxy`, `direct`): a Cloudflare WARP exit from the embedded userspace WireGuard pool, a healthy proxy from the public free lists (proxifly/free-proxy-list, TheSpeedX/PROXY-List, monosans/proxy-list and other GitHub lists, fetched and CONNECT/SOCKS5-checked in the background), or direct. On a rate limit or transport error the exit is rotated and the same model is retried before failover. Response headers `X-Resolved-Model`, `X-Proxy-LLM-Provider` and `X-Proxy-LLM-Egress` show what actually served the request.
 - **All three client protocols** (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, streaming included) for every provider.
 
@@ -20,8 +20,8 @@ Relevant configuration sections (see [config.example.json](config.example.json))
 
 | Setting | Meaning |
 | --- | --- |
-| `providers.freebuff` | `enabled`, `base_url`, `auth_tokens` (or env-style config), `rotation_interval`, `request_timeout`, `prefix`. Freebuff is active when tokens are set and it is not disabled. |
-| `providers.kilo`, `providers.llm7`, `providers.ovh` | `enabled` (default true), `base_url`, `prefix`. All keyless. |
+| `providers.freebuff` | `enabled`, `base_url`, `auth_tokens` (list of Freebuff tokens; rotated in turn, a rate-limited token is cooled down), `rotation_interval`, `request_timeout`, `prefix`. Freebuff is active when tokens are set and it is not disabled. |
+| `providers.kilo`, `providers.llm7`, `providers.ovh` | `enabled` (default true), `base_url`, `prefix`, `api_keys` (optional list; rotated in turn, a 429/401/403 key is cooled down). Keyless works without keys. |
 | `free_proxies` | `enabled`, `sources`, `refresh_minutes`, `max_proxies`, `health_concurrency`, `health_timeout_seconds`, `health_url`, `upstream_health_urls`, `egress_order`. |
 | `chain` | `aliases` (ordered model lists, default `auto`/`strong`), `auto_failover`, `max_failover_models`, `model_cooldown_seconds`, `egress_retries`. |
 

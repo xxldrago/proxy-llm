@@ -39,7 +39,7 @@
     "health_url": "https://www.cloudflare.com/cdn-cgi/trace",
     "egress_order": ["warp", "free_proxy", "direct"]
   },
-  // Extra upstreams: Kilo, LLM7 and OVH are keyless; Freebuff needs auth tokens.
+  // Extra upstreams: Kilo, LLM7, OVH, Pollinations, FLM, APIsFreeLLM and AI-Horde are keyless; Freebuff needs auth tokens.
   "providers": {
     "freebuff": {
       "enabled": false,
@@ -52,17 +52,44 @@
     "kilo": {
       "enabled": true,
       "base_url": "https://api.kilo.ai/api/gateway",
-      "prefix": "kilo/"
+      "prefix": "kilo/",
+      "api_keys": []
     },
     "llm7": {
       "enabled": true,
       "base_url": "https://api.llm7.io/v1",
-      "prefix": "llm7/"
+      "prefix": "llm7/",
+      "api_keys": []
     },
     "ovh": {
       "enabled": true,
       "base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
-      "prefix": "ovh/"
+      "prefix": "ovh/",
+      "api_keys": []
+    },
+    "pollinations": {
+      "enabled": true,
+      "base_url": "https://text.pollinations.ai",
+      "prefix": "pollinations/",
+      "api_keys": []
+    },
+    "flm": {
+      "enabled": true,
+      "base_url": "https://flm.stonech.at/v1",
+      "prefix": "flm/",
+      "api_keys": []
+    },
+    "apiaifree": {
+      "enabled": true,
+      "base_url": "https://api.apiaifree.com/v1",
+      "prefix": "apiaifree/",
+      "api_keys": []
+    },
+    "horde": {
+      "enabled": true,
+      "base_url": "https://oai.aihorde.net/v1",
+      "prefix": "horde/",
+      "api_keys": []
     }
   },
   // When a model reaches its limit the request moves to the next model here.
@@ -82,7 +109,11 @@
         "mimo-v2.6-flash-free",
         "ovh/gpt-oss-120b",
         "kilo/nvidia/nemotron-3.5-lightning:free",
-        "llm7/gpt-oss:20b"
+        "llm7/gpt-oss:20b",
+        "pollinations/openai-fast",
+        "flm/auto",
+        "apiaifree/free-ai",
+        "horde/Qwen/Qwen4-35B-A3B"
       ],
       "strong": [
         "freebuff/minimax/minimax-m2.7",
@@ -98,7 +129,11 @@
         "mimo-v2.6-flash-free",
         "ovh/gpt-oss-120b",
         "kilo/nvidia/nemotron-3.5-lightning:free",
-        "llm7/gpt-oss:20b"
+        "llm7/gpt-oss:20b",
+        "pollinations/openai-fast",
+        "flm/auto",
+        "apiaifree/free-ai",
+        "horde/Qwen/Qwen4-35B-A3B"
       ]
     },
     "auto_failover": true,

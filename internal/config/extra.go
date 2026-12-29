@@ -51,18 +51,23 @@ var DefaultChainOrder = []string{
 // ProvidersConfig enables the extra keyless and account-based upstreams that
 // the chain router serves next to the built-in OpenCode Zen/Go gateway.
 type ProvidersConfig struct {
-	Freebuff FreebuffConfig        `json:"freebuff"`
-	Kilo     KeylessProviderConfig `json:"kilo"`
-	LLM7     KeylessProviderConfig `json:"llm7"`
-	OVH      KeylessProviderConfig `json:"ovh"`
+	Freebuff     FreebuffConfig        `json:"freebuff"`
+	Kilo         KeylessProviderConfig `json:"kilo"`
+	LLM7         KeylessProviderConfig `json:"llm7"`
+	OVH          KeylessProviderConfig `json:"ovh"`
+	Pollinations KeylessProviderConfig `json:"pollinations"`
+	FLM          KeylessProviderConfig `json:"flm"`
+	APIAIFree    KeylessProviderConfig `json:"apiaifree"`
+	Horde        KeylessProviderConfig `json:"horde"`
 }
 
 // KeylessProviderConfig configures one anonymous OpenAI-compatible upstream
 // (KiloCode gateway, LLM7, OVHcloud AI Endpoints). Enabled defaults to true.
 type KeylessProviderConfig struct {
-	Enabled *bool  `json:"enabled,omitempty"`
-	BaseURL string `json:"base_url,omitempty"`
-	Prefix  string `json:"prefix,omitempty"`
+	Enabled *bool    `json:"enabled,omitempty"`
+	BaseURL string   `json:"base_url,omitempty"`
+	Prefix  string   `json:"prefix,omitempty"`
+	APIKeys []string `json:"api_keys,omitempty"`
 }
 
 // IsEnabled reports whether the provider is active (default true).
@@ -91,7 +96,7 @@ func (f FreebuffConfig) Active() bool {
 // AnyEnabled reports whether any extra provider can serve traffic. It is used
 // to allow a configuration without OpenCode credentials.
 func (p ProvidersConfig) AnyEnabled() bool {
-	return p.Freebuff.Active() || p.Kilo.IsEnabled() || p.LLM7.IsEnabled() || p.OVH.IsEnabled()
+	return p.Freebuff.Active() || p.Kilo.IsEnabled() || p.LLM7.IsEnabled() || p.OVH.IsEnabled() || p.Pollinations.IsEnabled() || p.FLM.IsEnabled() || p.APIAIFree.IsEnabled() || p.Horde.IsEnabled()
 }
 
 // FreeProxyConfig configures the free proxy list pool. The lists are fetched
@@ -142,6 +147,10 @@ func normalizeProviders(p *ProvidersConfig) error {
 		{"kilo", &p.Kilo, "https://api.kilo.ai/api/gateway"},
 		{"llm7", &p.LLM7, "https://api.llm7.io/v1"},
 		{"ovh", &p.OVH, "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"},
+		{"pollinations", &p.Pollinations, "https://text.pollinations.ai"},
+		{"flm", &p.FLM, "https://flm.stonech.at/v1"},
+		{"apiaifree", &p.APIAIFree, "https://api.apiaifree.com/v1"},
+		{"horde", &p.Horde, "https://oai.aihorde.net/v1"},
 	}
 	for _, item := range defaults {
 		item.cfg.BaseURL = strings.TrimRight(strings.TrimSpace(item.cfg.BaseURL), "/")
@@ -153,6 +162,7 @@ func normalizeProviders(p *ProvidersConfig) error {
 			return fmt.Errorf("providers.%s.base_url must be an http or https URL", item.name)
 		}
 		item.cfg.Prefix = normalizePrefix(item.cfg.Prefix, item.name+"/")
+		trimList(&item.cfg.APIKeys)
 	}
 	fb := &p.Freebuff
 	fb.BaseURL = strings.TrimRight(strings.TrimSpace(fb.BaseURL), "/")
@@ -286,6 +296,10 @@ func upstreamHealthURLs(p ProvidersConfig) []string {
 	add(p.Kilo.BaseURL, p.Kilo.IsEnabled())
 	add(p.LLM7.BaseURL, p.LLM7.IsEnabled())
 	add(p.OVH.BaseURL, p.OVH.IsEnabled())
+	add(p.Pollinations.BaseURL, p.Pollinations.IsEnabled())
+	add(p.FLM.BaseURL, p.FLM.IsEnabled())
+	add(p.APIAIFree.BaseURL, p.APIAIFree.IsEnabled())
+	add(p.Horde.BaseURL, p.Horde.IsEnabled())
 	add(p.Freebuff.BaseURL, p.Freebuff.Active())
 	return out
 }

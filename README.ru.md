@@ -7,12 +7,12 @@
 Этот репозиторий объединяет три проекта в один Go-шлюз под лицензией GPL-3.0-or-later (см. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)):
 
 - **opencode2api** (основа): шлюз OpenAI/Responses/Anthropic, преобразование протоколов, каталог моделей Zen/Go, ротация, пользовательский пул WARP, WebUI, телеметрия.
-- **bansos-router**: бесплатные источники без ключей, перенесённые на Go в `internal/keyless` (шлюз KiloCode, LLM7, OVHcloud AI Endpoints) с фильтрами возможностей, каталогами бесплатных моделей и парковкой моделей после ответов о квоте или лимите.
+- **bansos-router**: бесплатные источники без ключей, перенесённые на Go в `internal/keyless` (шлюз KiloCode, LLM7, OVHcloud AI Endpoints, Pollinations, FLM, APIsFreeLLM, AI-Horde) с фильтрами возможностей, каталогами бесплатных моделей и парковкой моделей после ответов о квоте или лимите.
 - **Freebuff2API** (MIT): источник Freebuff, перенесённый на Go в `internal/freebuff` (ротация токенов авторизации, управляемые запуски агентов, бесплатный сеанс, реестр моделей, скрытые метаданные).
 
 Поверх шлюза OpenCode пакет `internal/chain` добавляет:
 
-- **Автоматическое переключение моделей.** Когда модель достигает предела (HTTP 429/402/403/401, 5xx, текст о квоте или зал ожидания), она ставится на паузу на время охлаждения (с учётом Retry-After, не более 15 минут), и запрос переходит к следующей модели в цепочке, упорядоченной по силе. При `chain.auto_failover` (по умолчанию `true`) запрос к одной модели тоже откатывается по цепочке `auto`. `GET /v1/models` публикует алиасы цепочек (`auto`, `strong`) и все модели с префиксом провайдера: `freebuff/<model>`, `kilo/<model>`, `llm7/<model>`, `ovh/<model>`.
+- **Автоматическое переключение моделей.** Когда модель достигает предела (HTTP 429/402/403/401, 5xx, текст о квоте или зал ожидания), она ставится на паузу на время охлаждения (с учётом Retry-After, не более 15 минут), и запрос переходит к следующей модели в цепочке, упорядоченной по силе. При `chain.auto_failover` (по умолчанию `true`) запрос к одной модели тоже откатывается по цепочке `auto`. `GET /v1/models` публикует алиасы цепочек (`auto`, `strong`) и все модели с префиксом провайдера: `freebuff/<model>`, `kilo/<model>`, `llm7/<model>`, `ovh/<model>`, `pollinations/<model>`, `flm/<model>`, `apiaifree/<model>`, `horde/<model>`.
 - **Ротация выхода.** Каждая попытка выбирает маршрут из `free_proxies.egress_order` (по умолчанию `warp`, `free_proxy`, `direct`): выход Cloudflare WARP из встроенного пользовательского пула WireGuard, здоровый прокси из публичных бесплатных списков (proxifly/free-proxy-list, TheSpeedX/PROXY-List, monosans/proxy-list и другие списки с GitHub, загружаются и проверяются CONNECT/SOCKS5 в фоне) или прямое соединение. При лимите частоты или транспортной ошибке выход меняется, и та же модель повторяется до резервного переключения. Заголовки ответа `X-Resolved-Model`, `X-Proxy-LLM-Provider` и `X-Proxy-LLM-Egress` показывают, кто фактически обслужил запрос.
 - **Все три клиентских протокола** (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, включая потоковые) для каждого провайдера.
 
@@ -20,8 +20,8 @@
 
 | Параметр | Значение |
 | --- | --- |
-| `providers.freebuff` | `enabled`, `base_url`, `auth_tokens` (или конфигурация через env), `rotation_interval`, `request_timeout`, `prefix`. Freebuff активен, когда заданы токены и он не отключён. |
-| `providers.kilo`, `providers.llm7`, `providers.ovh` | `enabled` (по умолчанию true), `base_url`, `prefix`. Все без ключей. |
+| `providers.freebuff` | `enabled`, `base_url`, `auth_tokens` (список токенов Freebuff; используются по очереди, токен с 429 охлаждается), `rotation_interval`, `request_timeout`, `prefix`. Freebuff активен, когда заданы токены и он не отключён. |
+| `providers.kilo`, `providers.llm7`, `providers.ovh` | `enabled` (по умолчанию true), `base_url`, `prefix`, `api_keys` (необязательный список; используются по очереди, ключ с 429/401/403 охлаждается). Без ключей работают анонимно. |
 | `free_proxies` | `enabled`, `sources`, `refresh_minutes`, `max_proxies`, `health_concurrency`, `health_timeout_seconds`, `health_url`, `upstream_health_urls`, `egress_order`. |
 | `chain` | `aliases` (упорядоченные списки моделей, по умолчанию `auto`/`strong`), `auto_failover`, `max_failover_models`, `model_cooldown_seconds`, `egress_retries`. |
 

@@ -181,9 +181,20 @@ func (m *Manager) Chat(ctx context.Context, client *http.Client, publicID string
 		return nil, &UnknownModelError{Model: publicID}
 	}
 	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
+	var lastRateLimited *http.Response
+	attempts := len(m.tokens)
+	if attempts < 2 {
+		attempts = 2
+	}
+	if attempts > 6 {
+		attempts = 6
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		token, run, err := m.acquire(ctx, agentID)
 		if err != nil {
+			if lastRateLimited != nil {
+				return lastRateLimited, nil
+			}
 			return nil, err
 		}
 		sessionID, err := token.ensureSession(ctx, m)
@@ -231,13 +242,49 @@ func (m *Manager) Chat(ctx context.Context, client *http.Client, publicID string
 			token.markCooldown(30*time.Minute, "upstream auth rejected token")
 			token.invalidateSession("upstream auth rejected token")
 		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			cooldown := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+			if cooldown <= 0 {
+				cooldown = 5 * time.Minute
+			}
+			if cooldown > 15*time.Minute {
+				cooldown = 15 * time.Minute
+			}
+			m.log.Warn("freebuff token rate limited; rotating", "component", "freebuff", "token", token.name, "cooldown", cooldown.Round(time.Second))
+			token.markCooldown(cooldown, "upstream rate limited token")
+			token.release(run, m)
+			lastErr = errors.New("freebuff token rate limited")
+			lastRateLimited = resp
+			continue
+		}
 		token.release(run, m)
 		return resp, nil
 	}
+	if lastRateLimited != nil {
+		return lastRateLimited, nil
+	}
 	if lastErr == nil {
-		lastErr = errors.New("freebuff request failed twice")
+		lastErr = errors.New("freebuff request failed")
 	}
 	return nil, lastErr
+}
+
+// parseRetryAfterHeader reads a Retry-After value in seconds or HTTP-date form.
+func parseRetryAfterHeader(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	var seconds int
+	if _, err := fmt.Sscanf(value, "%d", &seconds); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		if wait := time.Until(at); wait > 0 {
+			return wait
+		}
+	}
+	return 0
 }
 
 func (m *Manager) acquire(ctx context.Context, agentID string) (*tokenState, *runState, error) {
