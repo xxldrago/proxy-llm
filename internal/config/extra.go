@@ -105,6 +105,7 @@ type FreeProxyConfig struct {
 	HealthConcurrency    int      `json:"health_concurrency,omitempty"`
 	HealthTimeoutSeconds int      `json:"health_timeout_seconds,omitempty"`
 	HealthURL            string   `json:"health_url,omitempty"`
+	UpstreamHealthURLs   []string `json:"upstream_health_urls,omitempty"`
 	EgressOrder          []string `json:"egress_order,omitempty"`
 }
 
@@ -205,13 +206,13 @@ func normalizeFreeProxies(f *FreeProxyConfig) error {
 		}
 	}
 	if f.RefreshMinutes == 0 {
-		f.RefreshMinutes = 30
+		f.RefreshMinutes = 15
 	}
 	if f.RefreshMinutes < 1 || f.RefreshMinutes > 1440 {
 		return errors.New("free_proxies.refresh_minutes must be between 1 and 1440")
 	}
 	if f.MaxProxies == 0 {
-		f.MaxProxies = 300
+		f.MaxProxies = 500
 	}
 	if f.MaxProxies < 1 || f.MaxProxies > 5000 {
 		return errors.New("free_proxies.max_proxies must be between 1 and 5000")
@@ -235,6 +236,13 @@ func normalizeFreeProxies(f *FreeProxyConfig) error {
 	if parsed, err := url.Parse(f.HealthURL); err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return errors.New("free_proxies.health_url must be an http or https URL")
 	}
+	trimList(&f.UpstreamHealthURLs)
+	for _, target := range f.UpstreamHealthURLs {
+		parsed, err := url.Parse(target)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return fmt.Errorf("free_proxies.upstream_health_urls contains an invalid URL %q", RedactURL(target))
+		}
+	}
 	if len(f.EgressOrder) == 0 {
 		f.EgressOrder = []string{"warp", "free_proxy", "direct"}
 	}
@@ -252,6 +260,34 @@ func normalizeFreeProxies(f *FreeProxyConfig) error {
 	}
 	f.EgressOrder = order
 	return nil
+}
+
+// upstreamHealthURLs derives proxy health targets from the enabled upstream
+// providers. A free proxy must reach at least one real API domain, not only
+// the generic health URL.
+func upstreamHealthURLs(p ProvidersConfig) []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(base string, enabled bool) {
+		if !enabled {
+			return
+		}
+		parsed, err := url.Parse(strings.TrimSpace(base))
+		if err != nil || parsed.Host == "" {
+			return
+		}
+		root := parsed.Scheme + "://" + parsed.Host
+		if seen[root] {
+			return
+		}
+		seen[root] = true
+		out = append(out, root)
+	}
+	add(p.Kilo.BaseURL, p.Kilo.IsEnabled())
+	add(p.LLM7.BaseURL, p.LLM7.IsEnabled())
+	add(p.OVH.BaseURL, p.OVH.IsEnabled())
+	add(p.Freebuff.BaseURL, p.Freebuff.Active())
+	return out
 }
 
 func normalizeChain(c *ChainConfig) error {
@@ -278,7 +314,7 @@ func normalizeChain(c *ChainConfig) error {
 		c.Aliases[alias] = cleaned
 	}
 	if c.MaxFailoverModels == 0 {
-		c.MaxFailoverModels = 5
+		c.MaxFailoverModels = 8
 	}
 	if c.MaxFailoverModels < 1 || c.MaxFailoverModels > 32 {
 		return errors.New("chain.max_failover_models must be between 1 and 32")
@@ -290,7 +326,7 @@ func normalizeChain(c *ChainConfig) error {
 		return errors.New("chain.model_cooldown_seconds must be between 5 and 3600")
 	}
 	if c.EgressRetries == 0 {
-		c.EgressRetries = 3
+		c.EgressRetries = 5
 	}
 	if c.EgressRetries < 1 || c.EgressRetries > 10 {
 		return errors.New("chain.egress_retries must be between 1 and 10")

@@ -559,6 +559,9 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if err := normalizeFreeProxies(&cfg.FreeProxies); err != nil {
 		return Config{}, err
 	}
+	if len(cfg.FreeProxies.UpstreamHealthURLs) == 0 {
+		cfg.FreeProxies.UpstreamHealthURLs = upstreamHealthURLs(cfg.Providers)
+	}
 	if err := normalizeChain(&cfg.Chain); err != nil {
 		return Config{}, err
 	}

@@ -22,7 +22,7 @@ Relevant configuration sections (see [config.example.json](config.example.json))
 | --- | --- |
 | `providers.freebuff` | `enabled`, `base_url`, `auth_tokens` (or env-style config), `rotation_interval`, `request_timeout`, `prefix`. Freebuff is active when tokens are set and it is not disabled. |
 | `providers.kilo`, `providers.llm7`, `providers.ovh` | `enabled` (default true), `base_url`, `prefix`. All keyless. |
-| `free_proxies` | `enabled`, `sources`, `refresh_minutes`, `max_proxies`, `health_concurrency`, `health_timeout_seconds`, `health_url`, `egress_order`. |
+| `free_proxies` | `enabled`, `sources`, `refresh_minutes`, `max_proxies`, `health_concurrency`, `health_timeout_seconds`, `health_url`, `upstream_health_urls`, `egress_order`. |
 | `chain` | `aliases` (ordered model lists, default `auto`/`strong`), `auto_failover`, `max_failover_models`, `model_cooldown_seconds`, `egress_retries`. |
 
 Quick check:

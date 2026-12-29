@@ -296,15 +296,38 @@ func (p *Pool) validate(ctx context.Context, candidates []string) []*Entry {
 	return healthy
 }
 
-// check verifies that the proxy can open a tunnel to the health URL's host.
-// HTTP proxies must answer CONNECT 200 and SOCKS5 proxies must complete the
-// handshake and connect; this mirrors the real HTTPS tunneling use.
+// check verifies that the proxy can open a tunnel to the health URL's host
+// and can also reach at least one upstream API domain. HTTP proxies must
+// answer CONNECT 200 and SOCKS5 proxies must complete the handshake and
+// connect; this mirrors the real HTTPS tunneling use.
 func (p *Pool) check(ctx context.Context, proxyURL string) (time.Duration, bool) {
+	latency, ok := p.checkTarget(ctx, proxyURL, p.cfg.HealthURL, true)
+	if !ok {
+		return 0, false
+	}
+	if len(p.cfg.UpstreamHealthURLs) == 0 {
+		return latency, true
+	}
+	for _, target := range p.cfg.UpstreamHealthURLs {
+		if ctx.Err() != nil {
+			return 0, false
+		}
+		if _, ok := p.checkTarget(ctx, proxyURL, target, false); ok {
+			return latency, true
+		}
+	}
+	return 0, false
+}
+
+// checkTarget opens a tunnel from proxyURL to targetURL and performs a real
+// HTTPS request. With requireOK the response must be HTTP 200; otherwise any
+// HTTP status line proves that the proxy reached the upstream domain.
+func (p *Pool) checkTarget(ctx context.Context, proxyURL, rawTargetURL string, requireOK bool) (time.Duration, bool) {
 	parsed, err := url.Parse(proxyURL)
 	if err != nil || parsed.Host == "" {
 		return 0, false
 	}
-	targetURL, err := url.Parse(p.cfg.HealthURL)
+	targetURL, err := url.Parse(rawTargetURL)
 	if err != nil || targetURL.Hostname() == "" {
 		return 0, false
 	}
@@ -380,7 +403,7 @@ func (p *Pool) check(ctx context.Context, proxyURL string) (time.Duration, bool)
 		return 0, false
 	}
 	line, err := bufio.NewReader(conn).ReadString('\n')
-	if err != nil || !strings.Contains(line, " 200") {
+	if err != nil || !statusOK(line, requireOK) {
 		return 0, false
 	}
 	latency := time.Since(started)
@@ -388,6 +411,20 @@ func (p *Pool) check(ctx context.Context, proxyURL string) (time.Duration, bool)
 		return 0, false
 	}
 	return latency, true
+}
+
+// statusOK reports whether an HTTP status line is acceptable. With requireOK
+// only 200 passes; otherwise any HTTP response passes.
+func statusOK(line string, requireOK bool) bool {
+	if requireOK {
+		return strings.Contains(line, " 200")
+	}
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "HTTP/") {
+		return false
+	}
+	fields := strings.Fields(line)
+	return len(fields) >= 2 && len(fields[1]) == 3
 }
 
 // Next returns the next healthy proxy that is not cooling down, or false when

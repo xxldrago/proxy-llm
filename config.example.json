@@ -32,8 +32,8 @@
       "https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt",
       "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt"
     ],
-    "refresh_minutes": 30,
-    "max_proxies": 300,
+    "refresh_minutes": 15,
+    "max_proxies": 500,
     "health_concurrency": 100,
     "health_timeout_seconds": 8,
     "health_url": "https://www.cloudflare.com/cdn-cgi/trace",
@@ -102,9 +102,9 @@
       ]
     },
     "auto_failover": true,
-    "max_failover_models": 5,
+    "max_failover_models": 8,
     "model_cooldown_seconds": 60,
-    "egress_retries": 3
+    "egress_retries": 5
   },
   "upstream": {
     "zen": "https://opencode.ai/zen",

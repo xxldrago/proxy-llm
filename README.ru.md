@@ -22,7 +22,7 @@
 | --- | --- |
 | `providers.freebuff` | `enabled`, `base_url`, `auth_tokens` (или конфигурация через env), `rotation_interval`, `request_timeout`, `prefix`. Freebuff активен, когда заданы токены и он не отключён. |
 | `providers.kilo`, `providers.llm7`, `providers.ovh` | `enabled` (по умолчанию true), `base_url`, `prefix`. Все без ключей. |
-| `free_proxies` | `enabled`, `sources`, `refresh_minutes`, `max_proxies`, `health_concurrency`, `health_timeout_seconds`, `health_url`, `egress_order`. |
+| `free_proxies` | `enabled`, `sources`, `refresh_minutes`, `max_proxies`, `health_concurrency`, `health_timeout_seconds`, `health_url`, `upstream_health_urls`, `egress_order`. |
 | `chain` | `aliases` (упорядоченные списки моделей, по умолчанию `auto`/`strong`), `auto_failover`, `max_failover_models`, `model_cooldown_seconds`, `egress_retries`. |
 
 Быстрая проверка:
