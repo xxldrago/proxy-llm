@@ -54,8 +54,8 @@
   // Deploy the worker and put its URL below, then add "relay" to
   // free_proxies.egress_order to use it as an egress kind.
   "relay": {
-    "enabled": false,
-    "urls": ["https://proxy-llm-relay.<account>.workers.dev"],
+    "enabled": true,
+    "urls": ["https://proxy-llm-relay.xxldrago.workers.dev"],
     "allowed_targets": [
       "https://api.kilocode.ai",
       "https://api.llm7.io",
