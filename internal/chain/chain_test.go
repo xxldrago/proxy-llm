@@ -21,6 +21,20 @@ func testHandler() *Handler {
 	}
 }
 
+func TestAdaptiveOrderingDemotesFailingModels(t *testing.T) {
+	h := testHandler()
+	h.recordModelAttempt("good", attemptResult{success: true}, 2*time.Second)
+	for i := 0; i < 3; i++ {
+		h.recordModelAttempt("bad", attemptResult{status: http.StatusTooManyRequests, reason: "quota_or_rate_limit", retryable: true}, 0)
+	}
+	list := []string{"bad", "good", "new"}
+	h.orderCandidates(list)
+	want := []string{"good", "new", "bad"}
+	if !reflect.DeepEqual(list, want) {
+		t.Fatalf("ordered candidates = %v, want %v", list, want)
+	}
+}
+
 func TestAliasCascadeIncludesFallbackAliases(t *testing.T) {
 	h := testHandler()
 	h.keyless = keyless.New(config.ProvidersConfig{}, nil)

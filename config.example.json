@@ -126,44 +126,44 @@
   "chain": {
     "aliases": {
       "auto": [
-        "freebuff/minimax/minimax-m2.7",
-        "freebuff/z-ai/glm-5.1",
         "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
-        "kilo/prime-intellect/intellect-4:free",
         "ovh/DeepSeek-V4.1-Flash-1017",
+        "pollinations/openai-fast",
+        "flm/auto",
+        "apiaifree/free-ai",
+        "llm7/gpt-oss:20b",
+        "horde/Qwen/Qwen4-35B-A3B",
+        "kilo/nvidia/nemotron-3.5-lightning:free",
         "ovh/Qwen3.5-397B-A17B",
+        "kilo/prime-intellect/intellect-4:free",
+        "ovh/gpt-oss-120b",
         "deepseek-v4.1-flash-free",
         "nemotron-3.5-super-vl-free",
         "hy4-flash-free",
         "big-pickle",
         "mimo-v2.6-flash-free",
-        "ovh/gpt-oss-120b",
-        "kilo/nvidia/nemotron-3.5-lightning:free",
-        "llm7/gpt-oss:20b",
-        "pollinations/openai-fast",
-        "flm/auto",
-        "apiaifree/free-ai",
-        "horde/Qwen/Qwen4-35B-A3B"
+        "freebuff/minimax/minimax-m2.7",
+        "freebuff/z-ai/glm-5.1"
       ],
       "strong": [
-        "freebuff/minimax/minimax-m2.7",
-        "freebuff/z-ai/glm-5.1",
         "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
-        "kilo/prime-intellect/intellect-4:free",
         "ovh/DeepSeek-V4.1-Flash-1017",
+        "pollinations/openai-fast",
+        "flm/auto",
+        "apiaifree/free-ai",
+        "llm7/gpt-oss:20b",
+        "horde/Qwen/Qwen4-35B-A3B",
+        "kilo/nvidia/nemotron-3.5-lightning:free",
         "ovh/Qwen3.5-397B-A17B",
+        "kilo/prime-intellect/intellect-4:free",
+        "ovh/gpt-oss-120b",
         "deepseek-v4.1-flash-free",
         "nemotron-3.5-super-vl-free",
         "hy4-flash-free",
         "big-pickle",
         "mimo-v2.6-flash-free",
-        "ovh/gpt-oss-120b",
-        "kilo/nvidia/nemotron-3.5-lightning:free",
-        "llm7/gpt-oss:20b",
-        "pollinations/openai-fast",
-        "flm/auto",
-        "apiaifree/free-ai",
-        "horde/Qwen/Qwen4-35B-A3B"
+        "freebuff/minimax/minimax-m2.7",
+        "freebuff/z-ai/glm-5.1"
       ]
     },
     "auto_failover": true,
@@ -171,9 +171,9 @@
     "model_cooldown_seconds": 60,
     "egress_retries": 2,
     "provider_backoff": {
-      "threshold": 6,
-      "base_seconds": 60,
-      "max_seconds": 900
+      "threshold": 5,
+      "base_seconds": 30,
+      "max_seconds": 300
     }
   },
   "upstream": {

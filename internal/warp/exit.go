@@ -22,6 +22,10 @@ import (
 const (
 	probeTimeout    = 5 * time.Second
 	probeCandidates = 10
+	// probeDomain is a real upstream host. The WARP IPv6 stack originally
+	// resolved only AAAA records, so IPv4-only upstreams failed with
+	// "no such host" even when the tunnel itself worked.
+	probeDomain = "api.kilo.ai"
 )
 
 type Stack string
@@ -63,6 +67,7 @@ type exit struct {
 	id        string
 	egress    netip.Addr
 	stack     Stack
+	hasV4     bool
 	device    *device.Device
 	network   *netstack.Net
 	mu        sync.Mutex
@@ -86,12 +91,20 @@ func newExitWithStack(ctx context.Context, reg registration, stack Stack, source
 	localV4, v4Err := parseAddress(reg.AddressV4)
 	var localAddresses []netip.Addr
 	var dns []netip.Addr
+	hasV4 := v4Err == nil && localV4.Is4()
 	switch stack {
 	case StackIPv6:
 		if v6Err != nil || !localV6.Is6() {
 			return nil, fmt.Errorf("invalid WARP IPv6 address %q", reg.AddressV6)
 		}
 		localAddresses = []netip.Addr{localV6}
+		// Keep the registered IPv4 address in the stack too: it lets the
+		// tunnel resolve A records and reach IPv4-only upstreams through the
+		// VPS-DNS fallback, while normal IPv6 traffic still uses the IPv6
+		// egress. Without it the stack cannot resolve IPv4-only domains.
+		if hasV4 {
+			localAddresses = append(localAddresses, localV4)
+		}
 		dns = []netip.Addr{dnsV6}
 	case StackIPv4:
 		if v4Err != nil || !localV4.Is4() {
@@ -103,7 +116,7 @@ func newExitWithStack(ctx context.Context, reg registration, stack Stack, source
 		if v6Err == nil && localV6.Is6() {
 			localAddresses = append(localAddresses, localV6)
 		}
-		if v4Err == nil && localV4.Is4() {
+		if hasV4 {
 			localAddresses = append(localAddresses, localV4)
 		}
 		if len(localAddresses) == 0 {
@@ -152,7 +165,7 @@ func newExitWithStack(ctx context.Context, reg registration, stack Stack, source
 		<-wg.Wait()
 		return nil, fmt.Errorf("start WARP device: %w", err)
 	}
-	e := &exit{id: reg.ID, stack: stack, device: wg, network: network}
+	e := &exit{id: reg.ID, stack: stack, device: wg, network: network, hasV4: hasV4}
 	egress, err := e.probe(ctx, wg, peerKey, endpoints)
 	if err != nil {
 		e.close()
@@ -334,7 +347,25 @@ func (e *exit) probeTarget(ctx context.Context, target probeTarget) (netip.Addr,
 	if target.network == "tcp6" && !egress.Is6() {
 		return netip.Addr{}, fmt.Errorf("WARP trace over IPv6 reported %s", egress)
 	}
+	if err := e.probeDNS(ctx); err != nil {
+		return netip.Addr{}, err
+	}
 	return egress, nil
+}
+
+// probeDNS verifies that the tunnel can resolve a real upstream hostname.
+// The IP-only Cloudflare trace does not exercise DNS.
+func (e *exit) probeDNS(ctx context.Context) error {
+	dnsCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	addrs, err := e.network.LookupContextHost(dnsCtx, probeDomain)
+	if err != nil {
+		return fmt.Errorf("resolve %s through WARP: %w", probeDomain, err)
+	}
+	if len(addrs) == 0 {
+		return fmt.Errorf("resolve %s through WARP: no addresses", probeDomain)
+	}
+	return nil
 }
 
 func parseTrace(body io.Reader) (netip.Addr, error) {
@@ -489,7 +520,91 @@ func (e *exit) dialContext(ctx context.Context, network, address string) (net.Co
 	default:
 		return nil, fmt.Errorf("unsupported WARP stack %q", e.stack)
 	}
-	return e.network.DialContext(ctx, network, address)
+	conn, err := e.network.DialContext(ctx, network, address)
+	if err == nil || !needsHostDNSFallback(err) {
+		return conn, err
+	}
+	return e.dialViaHostDNS(ctx, network, address, err)
+}
+
+// needsHostDNSFallback reports whether the tunnel could not resolve or select
+// an address for the host. In that case the VPS resolver is used instead.
+func needsHostDNSFallback(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	return strings.Contains(err.Error(), "no suitable address found")
+}
+
+// dialViaHostDNS resolves the hostname with the host's DNS (the VPS resolver),
+// then dials the resulting IP through the tunnel. This keeps keyless upstreams
+// usable when DNS inside WARP cannot resolve an IPv4-only domain.
+func (e *exit) dialViaHostDNS(ctx context.Context, network, address string, resolveErr error) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, resolveErr
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil, resolveErr
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return nil, resolveErr
+	}
+	var v6, v4 []string
+	for _, ip := range ips {
+		addr, ok := netip.AddrFromSlice(ip.IP)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		switch {
+		case addr.Is4():
+			v4 = append(v4, addr.String())
+		case addr.Is6():
+			v6 = append(v6, addr.String())
+		}
+	}
+	type target struct {
+		network string
+		address string
+	}
+	var targets []target
+	add := func(dialNetwork string, addrs []string) {
+		for _, ip := range addrs {
+			targets = append(targets, target{network: dialNetwork, address: net.JoinHostPort(ip, port)})
+		}
+	}
+	switch e.stack {
+	case StackIPv4:
+		add("tcp4", v4)
+	case StackDual:
+		if network == "tcp4" {
+			add("tcp4", v4)
+			add("tcp6", v6)
+		} else {
+			add("tcp6", v6)
+			add("tcp4", v4)
+		}
+	default: // StackIPv6 keeps IPv6 first and uses IPv4 only as a fallback.
+		add("tcp6", v6)
+		if e.hasV4 {
+			add("tcp4", v4)
+		}
+	}
+	var lastErr error
+	for _, item := range targets {
+		conn, err := e.network.DialContext(ctx, item.network, item.address)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, resolveErr
 }
 
 func (e *exit) dialNetwork() string {

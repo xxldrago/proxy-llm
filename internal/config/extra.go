@@ -40,24 +40,24 @@ var DefaultProxySources = []string{
 // llm7/, ovh/. An entry without a prefix is an OpenCode Zen model handled by
 // the built-in gateway.
 var DefaultChainOrder = []string{
-	"freebuff/minimax/minimax-m2.7",
-	"freebuff/z-ai/glm-5.1",
 	"kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
-	"kilo/prime-intellect/intellect-4:free",
+	"ovh/DeepSeek-V4.1-Flash-1017",
+	"pollinations/openai-fast",
 	"flm/auto",
 	"apiaifree/free-ai",
-	"pollinations/openai-fast",
-	"ovh/DeepSeek-V4.1-Flash-1017",
+	"llm7/gpt-oss:20b",
+	"horde/Qwen/Qwen4-35B-A3B",
+	"kilo/nvidia/nemotron-3.5-lightning:free",
 	"ovh/Qwen3.5-397B-A17B",
+	"kilo/prime-intellect/intellect-4:free",
+	"ovh/gpt-oss-120b",
 	"deepseek-v4.1-flash-free",
 	"nemotron-3.5-super-vl-free",
 	"hy4-flash-free",
 	"big-pickle",
 	"mimo-v2.6-flash-free",
-	"ovh/gpt-oss-120b",
-	"kilo/nvidia/nemotron-3.5-lightning:free",
-	"llm7/gpt-oss:20b",
-	"horde/Qwen/Qwen4-35B-A3B",
+	"freebuff/minimax/minimax-m2.7",
+	"freebuff/z-ai/glm-5.1",
 }
 
 // ProvidersConfig enables the extra keyless and account-based upstreams that

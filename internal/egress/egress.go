@@ -44,6 +44,7 @@ const (
 	defaultFailureCooldown = 15 * time.Second
 	defaultFreeTierBlock   = 15 * time.Minute
 	freeProxyHeaderTimeout = 8 * time.Second
+	relayRateLimitCooldown = 5 * time.Minute
 )
 
 // Manager owns egress selection. warp returns the current WARP pool, which
@@ -439,7 +440,11 @@ func (m *Manager) acquireRelay(tried map[string]bool) (*Route, error) {
 			cooldown = m.failureCooldown
 		case failure.IsNetworkAbuseBlock(status, body):
 			cooldown = m.freeTierBlock
-		case status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusProxyAuthRequired || status == http.StatusTooManyRequests || status == http.StatusPaymentRequired || status >= 500:
+		case status == http.StatusTooManyRequests || status == http.StatusPaymentRequired:
+			// A relay that answers 429 is rate limited as an egress path;
+			// keep it out of rotation longer than a transient failure.
+			cooldown = relayRateLimitCooldown
+		case status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusProxyAuthRequired || status >= 500:
 			cooldown = m.failureCooldown
 		default:
 			return

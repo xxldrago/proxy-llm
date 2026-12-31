@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +51,9 @@ type Handler struct {
 
 	providerBackoff providerBackoffConfig
 	breakers        map[string]*providerBreaker
+
+	statsMu sync.Mutex
+	stats   map[string]*modelStat
 }
 
 // cooldownKey scopes a cooldown to one model and one egress exit or credential.
@@ -107,6 +111,131 @@ const (
 	providerNeutral
 	providerFailure
 )
+
+const (
+	modelStatsWindow     = 10 * time.Minute
+	modelStatsMaxSamples = 32
+)
+
+type modelSample struct {
+	at      time.Time
+	ok      bool
+	latency time.Duration
+	penalty bool
+}
+
+type modelStat struct {
+	samples []modelSample
+}
+
+// recordModelAttempt keeps a short rolling history per public model. The
+// adaptive ordering uses it to move models with frequent 429s, timeouts or
+// transport errors below healthy ones while keeping untested models neutral.
+func (h *Handler) recordModelAttempt(model string, result attemptResult, latency time.Duration) {
+	if model == "" || result.clientCanceled {
+		return
+	}
+	switch result.reason {
+	case "deterministic_client_rejection", "capability_mismatch", "request_conversion_error", "encode_error", "request_error", "provider_not_configured":
+		return
+	}
+	now := time.Now()
+	sample := modelSample{
+		at:      now,
+		ok:      result.success,
+		penalty: result.reason == "quota_or_rate_limit" || result.reason == "ip_blocked" || result.transportErr || result.reason == "timeout" || result.reason == "first_event_timeout",
+	}
+	if result.success {
+		sample.latency = latency
+	}
+	h.statsMu.Lock()
+	if h.stats == nil {
+		h.stats = map[string]*modelStat{}
+	}
+	st := h.stats[model]
+	if st == nil {
+		st = &modelStat{}
+		h.stats[model] = st
+	}
+	cutoff := now.Add(-modelStatsWindow)
+	kept := st.samples[:0]
+	for _, old := range st.samples {
+		if old.at.After(cutoff) {
+			kept = append(kept, old)
+		}
+	}
+	st.samples = append(kept, sample)
+	if len(st.samples) > modelStatsMaxSamples {
+		st.samples = st.samples[len(st.samples)-modelStatsMaxSamples:]
+	}
+	h.statsMu.Unlock()
+}
+
+// modelScore ranks a model from recent samples. Untested models score 0, a
+// healthy fast model scores near 1, and models with repeated failures/429s or
+// slow answers score below zero.
+func (h *Handler) modelScore(model string, now time.Time) float64 {
+	h.statsMu.Lock()
+	defer h.statsMu.Unlock()
+	st := h.stats[model]
+	if st == nil {
+		return 0
+	}
+	cutoff := now.Add(-modelStatsWindow)
+	total, success, penalty, latCount := 0, 0, 0, 0
+	var latSum time.Duration
+	for _, sample := range st.samples {
+		if sample.at.Before(cutoff) {
+			continue
+		}
+		total++
+		if sample.ok {
+			success++
+			if sample.latency > 0 {
+				latSum += sample.latency
+				latCount++
+			}
+		} else if sample.penalty {
+			penalty++
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	score := float64(success-(total-success)) / float64(total)
+	score -= 0.75 * float64(penalty) / float64(total)
+	if latCount > 0 {
+		avg := time.Duration(int64(latSum) / int64(latCount))
+		latPenalty := avg.Seconds() / 30.0
+		if latPenalty > 1 {
+			latPenalty = 1
+		}
+		score -= 0.15 * latPenalty
+	}
+	return score
+}
+
+// orderCandidates sorts candidates by recent health and speed. Equal scores
+// keep their configured order, so adaptive ordering only moves models with
+// real evidence.
+func (h *Handler) orderCandidates(candidates []string) {
+	if len(candidates) < 2 {
+		return
+	}
+	now := time.Now()
+	type ranked struct {
+		id    string
+		score float64
+	}
+	items := make([]ranked, 0, len(candidates))
+	for _, candidate := range candidates {
+		items = append(items, ranked{id: candidate, score: h.modelScore(candidate, now)})
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].score > items[j].score })
+	for i, item := range items {
+		candidates[i] = item.id
+	}
+}
 
 // New builds the chain handler from the initial configuration. Provider
 // catalogs and the free proxy pool start with Start.
@@ -355,6 +484,7 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, extern
 		if !h.fits(candidate, kind, payload) {
 			continue
 		}
+		started := time.Now()
 		if kind == "opencode" {
 			key := cooldownKey{model: candidate, scope: opencodeScope}
 			permit, until := h.enterAttempt(r.Context(), key)
@@ -372,6 +502,7 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, extern
 				}
 			}
 			result := h.tryInner(w, r, payload, stream, external, candidate, cfg, onCommit)
+			h.recordModelAttempt(candidate, result, time.Since(started))
 			if result.success {
 				if probe {
 					h.finishProbe(key, 0)
@@ -552,6 +683,7 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, extern
 						h.keyless.ReportSuccess(candidate)
 					}
 					finishProviderSuccess()
+					h.recordModelAttempt(candidate, result, time.Since(started))
 					return
 				}
 				if result.clientCanceled {
@@ -611,6 +743,7 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, extern
 					h.park(key, cooldown, result.reason)
 				}
 				if result.committed {
+					h.recordModelAttempt(candidate, result, time.Since(started))
 					return
 				}
 				neutral := result.reason == "deterministic_client_rejection" ||
@@ -627,9 +760,16 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, extern
 						stopAll = true
 						break
 					}
-					// Exit/credential-scoped failures (IP block, quota) do
-					// not say anything about provider health; keep rotating
-					// exits without touching the breaker or closing a probe.
+					// A quota or IP block is scoped to the model/exit. Rotate
+					// the same egress kind once when budget allows, then move
+					// to the next model instead of walking slower egress kinds.
+					if result.reason == "quota_or_rate_limit" || result.reason == "ip_blocked" {
+						if attempt+1 < budget && routeKind != "direct" {
+							continue
+						}
+						stopAll = true
+						break
+					}
 					continue
 				}
 				if recordProviderFailure(result.reason, result.status) {
@@ -638,10 +778,10 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, extern
 				}
 				if result.transportErr {
 					transportFailures[route.Kind]++
-					// WARP exits usually fail the same way for an upstream they
-					// cannot reach; free proxies get one rotation before the
-					// kind is skipped. Either way another egress kind follows.
-					if route.Kind == "warp" || transportFailures[route.Kind] >= 2 {
+					// A broken exit must not fail the model after one try:
+					// spend the configured retries on fresh exits of the same
+					// kind before skipping that kind.
+					if transportFailures[route.Kind] >= 2 || route.Kind == "direct" {
 						skipKind[route.Kind] = true
 						break
 					}
@@ -659,6 +799,7 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request, extern
 				h.cancelProviderAttempt(provider, providerProbe)
 			}
 		}
+		h.recordModelAttempt(candidate, result, time.Since(started))
 		h.log.Info("model attempt failed; switching to next model",
 			"component", "chain", "model", candidate, "provider", kind, "status", result.status, "reason", result.reason)
 	}
@@ -735,9 +876,10 @@ func (h *Handler) candidates(cfg config.Config, publicModel string) []string {
 				continue
 			}
 			out = append(out, candidate)
-			if len(out) >= limit {
-				break
-			}
+		}
+		h.orderCandidates(out)
+		if len(out) > limit {
+			out = out[:limit]
 		}
 		return out
 	}
@@ -759,20 +901,23 @@ func (h *Handler) candidates(cfg config.Config, publicModel string) []string {
 				break
 			}
 		}
-		added := 0
+		fallbacks := make([]string, 0, len(fallback))
+		seen := map[string]bool{publicModel: true}
 		for _, candidate := range fallback {
-			if candidate == publicModel {
+			if seen[candidate] {
 				continue
 			}
 			if _, ok := h.resolveKind(candidate); !ok {
 				continue
 			}
-			out = append(out, candidate)
-			added++
-			if added >= cfg.Chain.MaxFailoverModels {
-				break
-			}
+			seen[candidate] = true
+			fallbacks = append(fallbacks, candidate)
 		}
+		h.orderCandidates(fallbacks)
+		if limit := cfg.Chain.MaxFailoverModels; limit > 0 && len(fallbacks) > limit {
+			fallbacks = fallbacks[:limit]
+		}
+		out = append(out, fallbacks...)
 	}
 	return out
 }
@@ -787,11 +932,20 @@ func (h *Handler) aliasCandidates(cfg config.Config, alias string) []string {
 		if !ok {
 			return
 		}
+		// Order each alias separately so the cascade boundaries stay intact.
+		group := make([]string, 0, len(order))
 		for _, candidate := range order {
 			if seen[candidate] {
 				continue
 			}
 			if _, ok := h.resolveKind(candidate); !ok {
+				continue
+			}
+			group = append(group, candidate)
+		}
+		h.orderCandidates(group)
+		for _, candidate := range group {
+			if seen[candidate] {
 				continue
 			}
 			seen[candidate] = true
