@@ -5,10 +5,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"testing"
 	"time"
 
 	"opencode2api/internal/config"
+	"opencode2api/internal/keyless"
 )
 
 func testHandler() *Handler {
@@ -16,6 +18,23 @@ func testHandler() *Handler {
 		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		states:   map[cooldownKey]*pairState{},
 		breakers: map[string]*providerBreaker{},
+	}
+}
+
+func TestAliasCascadeIncludesFallbackAliases(t *testing.T) {
+	h := testHandler()
+	h.keyless = keyless.New(config.ProvidersConfig{}, nil)
+	cfg := config.Config{}
+	cfg.Chain.Aliases = map[string][]string{
+		"auto-1m":     {"deepseek-v4.1-flash-free"},
+		"auto-500":    {"deepseek-v4.1-flash-free", "big-pickle"},
+		"auto-strong": {"big-pickle", "mimo-v2.6-flash-free"},
+	}
+	want := []string{"deepseek-v4.1-flash-free", "big-pickle", "mimo-v2.6-flash-free"}
+	for _, alias := range []string{"auto-1m", "auto-500"} {
+		if got := h.candidates(cfg, alias); !reflect.DeepEqual(got, want) {
+			t.Fatalf("candidates(%s) = %v, want %v", alias, got, want)
+		}
 	}
 }
 

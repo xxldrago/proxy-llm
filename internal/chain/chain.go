@@ -710,10 +710,20 @@ func (h *Handler) providerForCandidate(candidate, kind string) string {
 	}
 }
 
+// aliasFallbacks maps an alias to the aliases to try after every model in the
+// alias itself fails. Models already tried are not repeated.
+var aliasFallbacks = map[string][]string{
+	"auto-1m":  {"auto-500", "auto-strong"},
+	"auto-500": {"auto-strong"},
+}
+
 // candidates returns the ordered public model IDs to try for publicModel, or
 // nil when the built-in gateway owns the request.
 func (h *Handler) candidates(cfg config.Config, publicModel string) []string {
 	if order, ok := cfg.Chain.Aliases[publicModel]; ok {
+		if len(aliasFallbacks[publicModel]) > 0 {
+			return h.aliasCandidates(cfg, publicModel)
+		}
 		limit := cfg.Chain.MaxFailoverModels
 		if limit < 1 {
 			limit = 8
@@ -762,6 +772,34 @@ func (h *Handler) candidates(cfg config.Config, publicModel string) []string {
 				break
 			}
 		}
+	}
+	return out
+}
+
+// aliasCandidates builds the ordered candidate list for an alias and its
+// fallback aliases, skipping duplicates and models that cannot be resolved.
+func (h *Handler) aliasCandidates(cfg config.Config, alias string) []string {
+	out := make([]string, 0, len(cfg.Chain.Aliases[alias]))
+	seen := map[string]bool{}
+	add := func(name string) {
+		order, ok := cfg.Chain.Aliases[name]
+		if !ok {
+			return
+		}
+		for _, candidate := range order {
+			if seen[candidate] {
+				continue
+			}
+			if _, ok := h.resolveKind(candidate); !ok {
+				continue
+			}
+			seen[candidate] = true
+			out = append(out, candidate)
+		}
+	}
+	add(alias)
+	for _, fallback := range aliasFallbacks[alias] {
+		add(fallback)
 	}
 	return out
 }
