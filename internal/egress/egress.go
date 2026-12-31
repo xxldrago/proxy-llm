@@ -29,6 +29,9 @@ var ErrNoEgress = errors.New("no egress route is available")
 type Options struct {
 	FailureCooldown time.Duration
 	FreeTierBlock   time.Duration
+	// ResponseHeaderTimeout bounds the wait for upstream response headers on
+	// every route. Zero leaves the transport default in place.
+	ResponseHeaderTimeout time.Duration
 	// RelayURLs are user-controlled relay endpoints. When empty the relay
 	// egress kind is unavailable.
 	RelayURLs []string
@@ -40,6 +43,7 @@ type Options struct {
 const (
 	defaultFailureCooldown = 15 * time.Second
 	defaultFreeTierBlock   = 15 * time.Minute
+	freeProxyHeaderTimeout = 8 * time.Second
 )
 
 // Manager owns egress selection. warp returns the current WARP pool, which
@@ -49,6 +53,8 @@ type Manager struct {
 	proxies         *freeproxy.Pool
 	failureCooldown time.Duration
 	freeTierBlock   time.Duration
+
+	responseHeaderTimeout time.Duration
 
 	relayURLs    []string
 	relayTargets map[string]bool
@@ -92,15 +98,29 @@ func NewWithOptions(warpPool func() *warp.Pool, proxies *freeproxy.Pool, opts Op
 		}
 	}
 	return &Manager{
-		warp:            warpPool,
-		proxies:         proxies,
-		failureCooldown: opts.FailureCooldown,
-		freeTierBlock:   opts.FreeTierBlock,
-		relayURLs:       relays,
-		relayTargets:    targets,
-		relayCooling:    map[string]time.Time{},
-		logger:          opts.Logger,
+		warp:                  warpPool,
+		proxies:               proxies,
+		failureCooldown:       opts.FailureCooldown,
+		freeTierBlock:         opts.FreeTierBlock,
+		responseHeaderTimeout: opts.ResponseHeaderTimeout,
+		relayURLs:             relays,
+		relayTargets:          targets,
+		relayCooling:          map[string]time.Time{},
+		logger:                opts.Logger,
 	}
+}
+
+// applyResponseHeaderTimeout sets the wait for upstream response headers.
+// max caps it for a route kind; zero means no extra cap.
+func (m *Manager) applyResponseHeaderTimeout(transport *http.Transport, max time.Duration) {
+	timeout := m.responseHeaderTimeout
+	if timeout <= 0 {
+		return
+	}
+	if max > 0 && timeout > max {
+		timeout = max
+	}
+	transport.ResponseHeaderTimeout = timeout
 }
 
 func normalizeOrigin(raw string) string {
@@ -206,7 +226,7 @@ func (m *Manager) AcquireKind(kind string, tried map[string]bool) (*Route, error
 		if tried != nil && tried["direct:direct"] {
 			return nil, ErrNoEgress
 		}
-		return acquireDirect(), nil
+		return m.acquireDirect(), nil
 	default:
 		return nil, ErrNoEgress
 	}
@@ -246,6 +266,7 @@ func (m *Manager) acquireWARP(tried map[string]bool) (*Route, error) {
 	transport.MaxIdleConns = 16
 	transport.MaxIdleConnsPerHost = 8
 	transport.IdleConnTimeout = 60 * time.Second
+	m.applyResponseHeaderTimeout(transport, 0)
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -291,6 +312,7 @@ func (m *Manager) acquireProxy(tried map[string]bool) (*Route, error) {
 	transport.Proxy = http.ProxyURL(parsed)
 	transport.ForceAttemptHTTP2 = false
 	transport.TLSHandshakeTimeout = 10 * time.Second
+	m.applyResponseHeaderTimeout(transport, freeProxyHeaderTimeout)
 	transport.MaxIdleConns = 4
 	transport.MaxIdleConnsPerHost = 2
 	transport.IdleConnTimeout = 30 * time.Second
@@ -394,6 +416,7 @@ func (m *Manager) acquireRelay(tried map[string]bool) (*Route, error) {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	m.applyResponseHeaderTimeout(transport, 0)
 	client := &http.Client{
 		Transport: &relayTransport{base: transport, relayURL: parsed, allowed: m.relayTargets},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -435,10 +458,11 @@ func (m *Manager) acquireRelay(tried map[string]bool) (*Route, error) {
 	return route, nil
 }
 
-func acquireDirect() *Route {
+func (m *Manager) acquireDirect() *Route {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.ForceAttemptHTTP2 = true
+	m.applyResponseHeaderTimeout(transport, 0)
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
